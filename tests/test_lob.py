@@ -23,7 +23,7 @@ ADDRESS = {"name": "Alex Example", "address_line1": "100 Example Lane", "address
 DESTINATION = {"name": "Example Sender", "address_line1": "99 Example Postal Way",
                "address_city": "Exampletown", "address_state": "FL", "address_zip": "00000"}
 ADDRESSES = {"from": ADDRESS, "to": DESTINATION, "destination_verified": True}
-CLOCK = datetime(2026, 10, 19, 12, tzinfo=timezone.utc)
+CLOCK = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
 
 
 class FakeTransport:
