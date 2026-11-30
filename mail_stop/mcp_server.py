@@ -436,6 +436,12 @@ def serve_stdio(stdin=None, stdout=None) -> int:
     """Run the newline-delimited JSON-RPC 2.0 MCP server loop over stdio."""
     reader = stdin or sys.stdin
     writer = stdout or sys.stdout
+    for stream in (reader, writer):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
     for raw_line in reader:
         line = raw_line.strip()
         if not line:
