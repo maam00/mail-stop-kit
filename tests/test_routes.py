@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from mail_stop.ledger import Ledger, validate_event
 from mail_stop.policy import InputError, plan
-from mail_stop.routes import attach, directory, next_step, template
+from mail_stop.routes import attach, directory, next_step, search, template, validate
 from test_policy import HOUSEHOLD, piece
 
 
@@ -148,6 +148,20 @@ class RouteTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='routes'").fetchone())
         reopened = Ledger(self.ledger.folder)
         self.assertEqual(reopened.get(self.ident)["request"]["id"], self.ident)
+
+    def test_all_directory_routes_validate_and_search_filters_cleanly(self):
+        entries = directory()["routes"]
+        self.assertGreaterEqual(len(entries), 50)
+        ids = [e["directory_id"] for e in entries]
+        self.assertEqual(len(ids), len(set(ids)))
+        for entry in entries:
+            validate(entry, {"kind": "household", "sender": entry["sender_exact"]}, today=date(2026, 11, 29))
+        found = search("uline", channel="form")
+        self.assertEqual(found["count"], 1)
+        self.assertEqual(found["routes"][0]["directory_id"], "uline")
+        email_only = search("", channel="email")
+        self.assertGreaterEqual(email_only["count"], 10)
+        self.assertTrue(all(r["channel"] == "email" for r in email_only["routes"]))
 
 
 if __name__ == "__main__":

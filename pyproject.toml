@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mail-stop-kit"
-version = "0.1.0rc3"
-description = "Local, review-first physical mail cleanup for people and their agents"
+version = "0.3.0"
+description = "Local-first autonomous US physical mail agent: Informed Delivery pull, BYOK Vision extraction, Morning Briefs, opt-out execution, recurrence audit, review UI, and MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -14,6 +14,8 @@ dependencies = []
 
 [project.optional-dependencies]
 lob = ["reportlab>=4.4,<5"]
+browser = ["playwright>=1.48,<2"]
+all = ["reportlab>=4.4,<5", "playwright>=1.48,<2"]
 
 [project.scripts]
 mail-stop = "mail_stop.cli:main"

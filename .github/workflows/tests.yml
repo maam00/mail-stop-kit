@@ -45,6 +45,8 @@ jobs:
         run: |
           python -I -m mail_stop --help
           python -I -m mail_stop playbooks
-          python -I -m mail_stop routes
-      - name: Review fictional envelopes
-        run: python -m mail_stop plan --household examples/household.json --mail examples/mail.json
+          python -I -m mail_stop routes --search valpak
+      - name: Review fictional envelopes and morning brief
+        run: |
+          python -m mail_stop plan --household examples/household.json --mail examples/mail.json
+          python -m mail_stop brief --household examples/household.json --mail examples/mail.json

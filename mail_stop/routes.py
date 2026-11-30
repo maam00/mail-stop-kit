@@ -44,6 +44,29 @@ def directory():
     return json.loads(files("mail_stop").joinpath("route_directory.json").read_text(encoding="utf-8"))
 
 
+def search(query="", *, channel=None):
+    """Search public research suggestions by sender, scope, ID or channel.
+
+    Search results remain unverified public research and are never auto-attached.
+    """
+    if channel is not None and channel not in CHANNELS:
+        raise InputError("Unsupported route channel filter.")
+    tokens = normalize(query).split() if query else []
+    data = directory()
+    matches = []
+    for item in data["routes"]:
+        if channel and item["channel"] != channel:
+            continue
+        if tokens:
+            haystack = normalize(" ".join(
+                str(item.get(field, "")) for field in ("directory_id", "sender_exact", "provider_scope", "destination", "eligibility")
+            ))
+            if not all(token in haystack for token in tokens):
+                continue
+        matches.append(item)
+    return {"checked_on": data["checked_on"], "note": data["note"], "count": len(matches), "routes": matches}
+
+
 def template(ident):
     for item in directory()["routes"]:
         if item["directory_id"] == ident:

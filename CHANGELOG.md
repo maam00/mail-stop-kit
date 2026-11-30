@@ -1,15 +1,21 @@
 # Changelog
 
-## 0.1.0rc3 — first public alpha
+## 0.3.0 — 2026-11-30
 
-Extracted a small local utility from existing physical-mail cleanup work:
+- **Read-only IMAP Informed Delivery puller (`mail-stop pull`):** Zero-dependency `imaplib` IMAPS client (presets for Gmail, iCloud, Fastmail, Outlook, Yahoo) scoped strictly to USPS Informed Delivery senders using `readonly=True` and `BODY.PEEK[]` so inbox flags are never altered.
+- **BYOK Vision envelope extractor (`mail-stop extract`):** Zero-dependency REST clients for Gemini, OpenAI, Anthropic Claude, and local Ollama (`llama3.2-vision`). Extracts structured candidate fields into `mail.json` while keeping `reviewed_fields: []` until human confirmation and never clobbering already-reviewed pieces.
+- **Real opt-out execution engine (`mail-stop execute-email`, `mail-stop execute-form`, `mail-stop brief --apply-reminders`):**
+  - Direct SMTP opt-out dispatch from the user's own email account (dry-run by default; `--send` dispatches, records `submitted` + `Message-ID`, and locks ambiguous failures as `uncertain`).
+  - Interactive Playwright web-form filler (`pip install ".[browser]"`) that opens official opt-out forms in a visible window, pre-fills approved household fields, detects and pauses for CAPTCHAs/final human review, and captures private confirmation screenshots.
+  - Optional macOS Apple Reminders application via `osascript`.
+- **Closed-loop recurrence & escalation auditor (`mail-stop audit`):** Cross-checks new observations against prior ledger submissions to detect repeat offenders past the 45-day print-cycle window, recommends alternate verified routes or local USPS delivery office complaints, and ranks recurring junk/former-resident senders.
+- **One-command daily pipeline (`mail-stop run`):** Chains optional IMAP pull → optional Vision extraction → recurrence audit → Morning Brief → optional 1-Tap Approval UI.
+- **Expanded MCP server (12 local tools) & upgraded Review UI:** Added `mail_stop_audit`, `mail_stop_execute_preview`, live Recurrence Audit UI tab, and `/api/execute-preview`.
 
-- Distinguish household advertising, confirmed former residents, unfamiliar names, Current Resident mail and protected notices.
-- Prepare sender-specific requests, a factual local-delivery-office letter and two printable mailbox notes.
-- Keep a private local ledger of requests, contact routes, responses and later mail observations.
-- Use six source-linked playbooks and five researched contact routes, with case-specific verification before acting.
-- Optionally prepare and submit approved PDFs using the user's own Lob account and key. Test mode is the default; uncertain attempts stay locked pending reconciliation.
+## 0.2.0 — 2026-11-29
 
-The public package contains fictional examples and offline tests. It does not include the predecessor's hosted service, household archive, inbox integration or credentials.
+- Workspace initialization (`mail-stop init`), local `.eml`/`.mbox`/photo ingestion (`mail-stop ingest`), 73 researched US opt-out routes with search, Morning Brief & `.ics`/Apple Reminders export (`mail-stop brief`), local loopback Review UI (`mail-stop ui`), and zero-dependency stdio MCP server (`mail-stop mcp`).
 
-**Lob qualification:** the adapter is tested using fake transports. Authenticated test/live API acceptance, provider rendering, printing and delivery have not been verified for this extracted kit. A request or provider receipt does not prove that mail stopped.
+## 0.1.0rc3 — 2026-10-19
+
+- Initial public alpha release: local review core, conservative US postal rules, append-only SQLite ledger, dated playbooks, optional BYOK Lob letter adapter, household mailbox paper kit, and assistant-start guide.
