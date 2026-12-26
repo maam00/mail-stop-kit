@@ -15,3 +15,18 @@ Never submit real envelope images, inbox samples, household names or addresses, 
 The initial publication commit is a reviewed extraction from earlier private Mailroom work. It is not the full development history; the private service and household archive were deliberately excluded.
 
 Keep new changes in focused commits with a concrete purpose and relevant validation. Separate unrelated fixes and documentation changes so readers can follow how the kit improves. Preserve that public history going forward. Do not reconstruct, backdate or publish private history to make the repository appear older.
+
+## Smallest useful change
+
+Start with a failing fictional envelope. The [100-case evaluation](docs/evaluation.md) documents the schema, expected decisions and how to isolate a case. Make sure an unsafe case cannot produce a draft or a late-delivery alert. Test both the matching ad and its removal. Keep private paths out of recordings. Leave any automatic submission, model call or external download out of the demo.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install ".[lob]"
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -I -m mail_stop demo --without-late
+```
+
+On Windows use `.venv\Scripts\python.exe`. For the [project skills](SKILL.md), keep both wrappers thin. Edit the shared procedure once. In a clean session check that each client lists the project skill and can run the two commands in [the replay guide](docs/demo.md). Distinguish discovery from an actual model turn.
+
+The README recording uses real standard output with color and pauses added for readability. Regenerate it on macOS or Linux with [agg](https://github.com/asciinema/agg) 1.9 on PATH and `python3 scripts/record_demo.py`. This is optional. The demo itself has no runtime dependencies beyond Python.

@@ -14,7 +14,7 @@ This example uses the fictional household and mail already included in the kit. 
 | Mail | Promotional catalog, addressed only to Taylor |
 | Household confirmation | Taylor is a confirmed former resident |
 
-The names, address, postal code and sender are invented. A person or agent transcribes selected evidence into the input format; this kit does not perform OCR or independently establish who lives at an address. The example's review flags describe the fictional setup, not an automated identity check.
+The names, address, postal code and sender are invented. This example uses manually checked fields. Optional vision extraction can propose a transcription. Neither the extractor nor the review flags verify who lives here.
 
 ## After: the actual exported draft
 
@@ -69,13 +69,8 @@ python3 -m mail_stop show f1d963a10b8a0f07ac8f3b67 --data "$MAIL_STOP_DEMO/ledge
 
 On Windows, use a new temporary folder path in place of `$MAIL_STOP_DEMO/ledger`. Keep real household inputs and ledgers outside the repository.
 
-## If the right route is a physical letter
+## Where this example stops
 
-The optional Lob adapter connects a reviewed draft to physical-mail submission using **your own account and key**. You pay Lob directly. The path is:
+This former-resident correction is for the current occupant to review manually. The kit will not dispatch it using SMTP, browser automation or Lob. A sender may decline to act. Never use someone else’s account, and never supply identity documents for them.
 
-1. Verify a postal contact route for that specific sender. A form or email route is not permission to substitute a paid letter.
-2. Prepare the exact content PDF and review the destination and service.
-3. Approve that letter and the current account-specific cost before a live send.
-4. Submit once and keep the provider reference in the local ledger. An uncertain attempt stays locked for reconciliation, not a fresh send.
-
-The [mailing guide](mailing.md) has the commands. You can try its local test-mode PDF preview without a key, or print the PDF yourself. This page does not include a made-up successful Lob receipt: the extracted adapter has offline test coverage, but its authenticated test/live API, printing and delivery have not been verified.
+For eligible household letters, see the [optional mailing guide](mailing.md).

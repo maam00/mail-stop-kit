@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0rc1 — local release candidate
+
+- Try a 65-day synthetic mailbox with `python3 -m mail_stop demo`. Resume the original day-50 case history in a fresh process, then remove the only late ad with `--without-late`.
+- Add native project skills for Codex and Claude Code, a shared procedure, guided setup, minimized review and status output and the `mail_stop_status` MCP tool.
+- Match reviewed physical ads by recipient scope, address and unit, sender and date. Use the original route’s review interval. Distinguish duplicate observations, conflicting identifiers, previews, protected notices and unverified notes.
+- Preserve case state across CLI, MCP and browser review. Require separate route checks, refuse automatic former-resident dispatch, lock uncertain SMTP and form attempts, and recheck older drafts before provider use.
+- Require an explicit vision provider. Refuse unsafe workspaces, altered images and accidental promotion of digest previews. Deduplicate renamed scans with identical bytes.
+- Add [100 synthetic cases](docs/evaluation.md) and regression checks covering saved handoffs, protected mail, submission attempts, packaging and client entry points.
+
+### Upgrading
+
+Keep a private backup of your ledger. Existing drafts and history remain. Earlier manual observations lacking `observation_type` can appear in local planning but no longer count as confirmed deliveries. Record actual new physical observations separately. Legacy ledgers predating schema v3 require migration through a write-enabled command before read-only status. No new service, migration of private data to a server or automatic job is involved.
+
 ## 0.3.0 — 2026-11-30
 
 - **Read-only IMAP Informed Delivery puller (`mail-stop pull`):** Zero-dependency `imaplib` IMAPS client (presets for Gmail, iCloud, Fastmail, Outlook, Yahoo) scoped strictly to USPS Informed Delivery senders using `readonly=True` and `BODY.PEEK[]` so inbox flags are never altered.

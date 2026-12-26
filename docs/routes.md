@@ -70,7 +70,7 @@ If the official process requires a physical enclosure, `requires_physical_enclos
 - `confirmation_needed`: inspect the actual receipt and complete only the applicable authorized verification step.
 - `waiting`: preserve the existing receipt and inspect subsequent evidence.
 - `review_due`: the user's chosen review date arrived; no automatic failure/resend claim.
-- `review_new_observation`: later mail was observed after a provider-reported change; inspect the piece, not just its sender name.
+- `review_new_observation`: a reviewed physical ad matched the request after its review window. Inspect the label and receipt.
 - `waiting_for_household_kit`: a real kit submission exists, but arrival/placement remains unverified.
 - `closed`: user closure takes precedence, even if another observation arrives.
 
@@ -81,6 +81,12 @@ mail-stop record DRAFT_ID --data PRIVATE_FOLDER --event confirmation_completed -
 ```
 
 This requires an existing real submission and does not establish a change or suppression. Test-mode Lob acceptance never makes a real confirmation eligible. The agenda installs no timer, follow-up job or outside contact.
+
+## When does a repeat count?
+
+The audit uses the saved route at the original attempt. Later edits do not restart the clock. For a custom route you may add a positive integer `processing_window_days` backed by its published guidance. The packaged directory includes numeric estimates for 62 of 73 routes. They convert the existing research to calendar-day review intervals, not verified deadlines. A week is seven days. Some sources describe catalog cycles or imprecise delays, so recheck the actual source and receipt.
+
+Without a numeric interval the tool uses 45 days. To compare a different interval without changing history, use `python3 -m mail_stop followup --data DIR --window-days 90`. Day 60 remains inside a 60-day window. A day-61 ad warrants review. A second photo, a delivery preview, an unrelated bill, a different unit or a free-text observation note cannot establish that result. Check the [worked example](demo.md) and [event semantics](outcomes.md).
 
 ## Included public routes, checked October 19, 2026
 

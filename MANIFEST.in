@@ -1,0 +1,6 @@
+include AGENTS.md SKILL.md CHANGELOG.md SECURITY.md CONTRIBUTING.md
+include .agents/skills/mail-stop-kit/SKILL.md .claude/skills/mail-stop-kit/SKILL.md
+include scripts/record_demo.py
+recursive-include docs *.md *.gif *.svg
+recursive-include tests *.py *.json
+recursive-include examples *.json

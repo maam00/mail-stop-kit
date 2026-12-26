@@ -50,3 +50,9 @@ jobs:
         run: |
           python -m mail_stop plan --household examples/household.json --mail examples/mail.json
           python -m mail_stop brief --household examples/household.json --mail examples/mail.json
+      - name: Replay installed demo in separate processes
+        run: |
+          python -I -m mail_stop demo
+          python -I -m mail_stop demo --stage start --data "${{ runner.temp }}/mail-demo"
+          python -I -m mail_stop demo --stage resume --data "${{ runner.temp }}/mail-demo"
+          python -I -m mail_stop demo --stage resume --data "${{ runner.temp }}/mail-demo" --without-late

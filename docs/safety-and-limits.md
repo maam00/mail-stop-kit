@@ -1,29 +1,37 @@
-# Privacy, Safety, and Limits
+# Privacy, safety and limits
 
-Mail Stop Kit is designed so you can pair AI convenience with strict local control over sensitive household mail.
+You can review US physical mail without an inbox connection or a model. The kit has no telemetry, hosted account, advertising feed or shared address database. The default demo uses fictional data in a disposable directory. A coding agent is separate software with its own filesystem permissions, logs and model provider.
 
-## Local data & permissions
+## What leaves the device?
 
-- Private workspaces and SQLite ledgers contain names, street addresses, drafts, staged envelope images, and recorded evidence.
-- On POSIX systems, directories are created with mode `0700` and files/databases with mode `0600`. Files are **not encrypted at rest**; store your workspace outside Git repositories, cloud-synced public folders, or shared logs.
-- `mail-stop ui` binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`), requires a per-session random CSRF token (`X-MailStop-Token`) on every mutation, sets `Content-Security-Policy` with zero external origins, and validates staged image paths against directory traversal.
-- `mail-stop mcp` runs strictly over local stdio with zero outbound network requests and deliberately omits paid Lob submission tools.
-- When you pass envelope images or exports to a cloud-hosted LLM/assistant, your assistant's own privacy policy applies; offline kit code does not make a cloud model local.
+| Choice | Exposure |
+|---|---|
+| `demo`, `setup`, `ingest`, `review`, `status`, `prepare`, `followup` | The CLI makes no network calls. Ingestion copies chosen files locally. Setup, full reports and drafts can expose names and addresses on screen. |
+| An AI assistant, including a local stdio MCP connection | The MCP server makes no network requests. Its client can send prompts, paths, tool inputs and outputs to a model provider. Use fictional data to try it first. |
+| `ui` | Serves private records and staged images to the local browser over loopback HTTP. Links you open can contact outside websites. Close the server after review. Do not expose the port or use a shared computer. |
+| `pull` or `run --imap-host` | Contacts the selected IMAP server, searches for digests, reads messages in read-only mode and stores raw email and extracted images. Sender search cannot authenticate a message. |
+| `extract --provider` or `run --vision` | Gemini, OpenAI and Anthropic receive the images selected for extraction. Without a piece filter this can include all eligible staged images. Ollama sends images to its configured endpoint, which must be trusted and local for offline use. Providers may charge or retain data. |
+| `execute-email --send` | Sends through the selected SMTP account after route and evidence checks. A local preview omits the send flag. |
+| `execute-form --launch` | Contacts the website and can disclose fields as soon as they are filled, even before submission. Complete verification yourself. Never bypass a CAPTCHA. Only type `SUBMITTED` with `--record-submitted` after an actual submission. |
+| Calendar files, AppleScript or `--apply-reminders` | Exported reminders can contain private information. Importing or applying them can sync it with other devices or accounts. |
+| `lob-send`, `lob-reconcile` | Contact Lob, including in test mode. Paid live letters need separate approval. Read [the mailing guide](mailing.md). |
 
-## What the kit does and does not claim
+The optional `run` command combines explicitly selected integrations. It does not send opt-outs. Keep credentials out of chat, command arguments, shell history, issues and screenshots. Check official service terms and authority before processing any material. [USPS Informed Delivery terms](https://reg.usps.com/informeddelivery/terms-conditions.html) restrict reproduction and use of service images. Do not publish, pool or sell those images. Use synthetic fixtures in this project.
 
-- **No silent automation:** `plan`, `ingest`, `brief`, `routes`, `prepare`, `next`, and `ui` never email a sender, submit a web form, call a phone number, or spend money.
-- **Human review is explicit:** `ingest` always sets `reviewed_fields: []` and `kind: "unknown"`. Model extraction is never treated as human verification.
-- **Previews are not delivery proof:** A USPS Informed Delivery preview shows exterior envelope imagery; it does not prove physical delivery, reveal sealed contents, or establish balances/deadlines.
-- **Receipts are not suppression proof:** Recording `submitted`, `acknowledged`, or `change_reported` preserves factual evidence while keeping `mail_reduction_verified: false`.
-- **Protected notices stay protected:** Visible cues such as Explanation of Benefits, tax/court/jury/collection notices, open enrollment, or payment due override advertising classifications.
-- **Former residents:** Never open someone else's sealed mail, change their accounts, file their change of address, or submit `OptOutPrescreen` on their behalf.
-- **US scope:** Rules, playbooks, and the route directory apply to United States domestic mail.
+## Storage and removal
 
-## Optional Lob adapter validation scope
+Keep a dedicated directory outside Git and synced folders. On POSIX the kit uses owner-only workspace directories and private files. **Contents are unencrypted.** Use operating-system account controls, disk encryption and protected backups. Use one workspace per household. Do not open third-party SQLite files or demo snapshots.
 
-- PDF generation and submission/reconciliation state machines are covered by offline unit tests with fake transports.
-- Paid live printing and postal delivery require your own Lob account and explicit key file, exact PDF preview, digest approval, fresh account-specific price basis, and `--allow-live`.
-- Authenticated test/live API runs against Lob remain a separate user-authorized step; no live Lob delivery is claimed by this release.
+The workspace can contain household names, addresses, raw digests, image copies, original paths, transcription, drafts, event evidence, receipts and letter PDFs. No automatic expiry runs. An empty staged list does not erase history. Stop the server before managing files. When finished, remove the dedicated workspace using your operating system after checking whether outstanding attempts need reconciliation. Exports, source files, agent history, provider copies, synced reminders and backups must be managed separately. Deleting history loses duplicate protection.
 
-See [SECURITY.md](../SECURITY.md) for reporting vulnerabilities.
+`status` and `review` minimize output. Stable case IDs can link sessions and may be guessable from household facts. Never publish them as anonymous records. Full reports and `show` contain more detail. Treat envelope text and links as untrusted.
+
+## What the rules cannot decide
+
+- A resident can describe what reached their mailbox. That does not establish someone else's move, new address, identity or permission. Never open, discard, forward, impersonate or change another person's account, credit preferences or address.
+- “Or Current Resident” can make mail valid here. Different unit, unfamiliar name, confirmed former resident and occupant advertising are separate cases. [Start with the printed label](still-arriving.md).
+- A billing or medical cue can override an advertising label. Rules can miss unfamiliar wording. Keep all doubtful items out of advertising removals and avoid inferring balances or deadlines from the envelope.
+- A sender directory entry or a checked box cannot authenticate authority. Verify the official channel and procedure yourself. Former-resident corrections stay manual. An ambiguous attempt needs reconciliation and must never trigger a blind retry.
+- A digest is a preview. A sent request, reply or reported change does not verify suppression. A late ad could be from a different list. Incomplete observations cannot establish reduced volume.
+
+The [offline evaluation](evaluation.md) uses synthetic cases and fake transports. It does not test a live inbox, provider acceptance, physical delivery or actual reductions. See [SECURITY.md](../SECURITY.md) for responsible reporting.

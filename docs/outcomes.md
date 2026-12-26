@@ -36,3 +36,12 @@ The same event/evidence is recorded once. An additional submission after a recor
 Lob states are `prepared`, `approved`, `submitting`, `uncertain`, and `accepted`. `submitting` after an interruption means acceptance is uncertain, not that it is safe to retry. `accepted` in test mode means no physical mail or charge. Live `accepted` means a matching letter resource exists at Lob, including resources whose rendering later failed; inspect the saved provider status. It does not mean printing, postal handoff, delivery, or correction. Render failure still does not authorize a duplicate.
 
 Use `next`/`agenda` for a local view of what remains. A user-chosen review date is not a provider deadline or an automatic retry instruction. Provider processing-window text is retained without converting it into a guaranteed date. See [routes](routes.md).
+
+
+## Resume without replaying an action
+
+`status --data DIR` works from saved records alone. `review --data DIR` includes the current staged batch. A saved case can therefore be quiet in status and show a new late ad in review. Only `review --save` persists the eligible observations from that review. Both commands omit names, addresses, source IDs and notes from their summaries. Stable case IDs remain sensitive. Full `show`, `brief` and `followup` reports contain household information.
+
+A `mail_observed` note cannot stand in for a reviewed piece. Supply an explicit physical observation with the sender, recipient, full address, kind and actual date. Check [the input schema](input.md). The audit compares that date with the first real submission date. For a manual event, provide the known `--observed-on` date when recording an earlier submission. Otherwise the local event timestamp is used.
+
+An SMTP dispatch or a form prefill first records an uncertain attempt. A crash or ambiguous result blocks automatic retries. Verify the original receipt before recording any confirmed submission. Never create another ledger to get around a lock. The separate Lob adapter keeps its own reconciliation rules.

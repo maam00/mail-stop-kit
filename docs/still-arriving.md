@@ -1,8 +1,8 @@
 # I already tried returning it. What next?
 
-Start with what actually happened. Which sender keeps appearing? Is this another physical envelope or only an Informed Delivery preview? What did the household try, on what date, and is there a receipt or reply?
+**Keep it sealed. Check the street and apartment number first.** For a different address, hand it back to the carrier unmarked. For this address, check above and around the window for “or Resident”, “Occupant” or similar wording. “Current” can be omitted and the order reversed.
 
-These questions came from people describing repeated attempts, not from a new guaranteed removal procedure. In a [January 2026 homeowner discussion](https://www.reddit.com/r/homeowners/comments/1qpnhfo/mail_for_previous_owners/), people reported success after contacting individual senders. A [July 2025 technical discussion](https://news.ycombinator.com/item?id=44635867) included previews of former residents' mail that never physically arrived. Those are useful failure cases; anecdotes do not establish a success rate.
+If the name is unfamiliar, ask your household before concluding anyone moved. Never open, discard, forward or change the address of someone else’s mail. Do not use their identity to opt out of credit offers. If you are unsure, ask the carrier or local Post Office.
 
 ## Work out which problem remains
 
@@ -18,6 +18,10 @@ These questions came from people describing repeated attempts, not from a new gu
 | Only a preview appeared | Record it as a preview. Ask whether the household physically received it before describing continued delivery. |
 
 Procedure sources checked October 20, 2026: [USPS misdelivery and Marketing Mail guidance](https://faq.usps.com/articles/Knowledge/How-is-Undeliverable-and-Misdelivered-Mail-Handled), [USPS addressing, sections 3.1.3 and 3.4.1](https://pe.usps.com/text/dmm300/602.htm), and [USPS complaints, section 6.1](https://pe.usps.com/text/dmm300/608.htm). Recheck the relevant source before action.
+
+## A second delivery
+
+Record the date and whether this was a physical ad from the same sender for the same recipient and unit. A bank statement or a duplicate scan does not count. Compare it with the original receipt and any waiting period. [Try this comparison with fictional mail](demo.md).
 
 ## Use the pieces already in this kit
 
