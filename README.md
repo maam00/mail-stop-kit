@@ -3,11 +3,13 @@
 [![Offline tests](https://github.com/maam00/mail-stop-kit/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/maam00/mail-stop-kit/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A local-first, end-to-end autonomous agent for US physical mail — with strict USPS guardrails and human-in-the-loop approval.**
+**Review US mail, prepare opt-out requests, and track what keeps arriving.**
 
-Pull **USPS Informed Delivery** digests read-only over IMAP (or drop scanner/phone photos) → read envelopes automatically with **BYOK Vision** (Gemini, OpenAI, Anthropic, or local Ollama) → get a daily **Morning Brief** pushed straight to **Apple Reminders** / Calendar (`.ics`) → **actually stop junk & former-resident mail** across **73 researched US senders** via your own SMTP email, an interactive **Playwright** form filler, or optional BYOK **Lob** letters → **audit repeat offenders 45+ days later**.
+Import USPS Informed Delivery digests over read-only IMAP or start with scans and phone photos. Review each envelope, choose from **73 researched opt-out routes**, and track requests in a local ledger. The workspace stores images and names unencrypted, so keep it in a private folder. After 45 days, check for repeat mailings. Submitting a request does not guarantee delivery will stop.
 
-> **Zero core dependencies. 100% local & BYOK.** Python 3.11+ stdlib powers the CLI, IMAP puller, Vision API clients, SMTP sender, recurrence auditor, loopback Review UI, and stdio MCP server. No cloud account, no subscription, no telemetry. Optional extras: `.[browser]` (Playwright form filler) and `.[lob]` (ReportLab PDFs + Lob letters).
+> **Where your images go.** `mail-stop extract` defaults to Gemini. If you use Gemini, OpenAI, or Anthropic, the selected provider receives the envelope images for analysis, including any visible names and addresses. To keep image processing on your computer, use `--provider ollama` with a local model and server. For `mail-stop run`, use `--vision ollama` or omit `--vision` to skip image analysis. [Privacy and safety details](docs/safety-and-limits.md)
+
+The core CLI runs on Python 3.11+ with no third-party dependencies. Optional extras include `.[browser]` for interactive forms and `.[lob]` for PDFs and postal letters. Email, web forms, and Lob use external services when you choose them.
 
 [![A fictional former resident's catalog becomes a sender-specific draft and a private ledger entry, still marked draft](docs/media/before-after.svg)](docs/before-after.md)
 
@@ -35,8 +37,8 @@ Important  Email Opt-Outs      Web Form Opt-Outs       Postal / Postmaster
   ▼         │                      │                        │
 Apple      Sent from YOUR       Visible Playwright       Printed or sent via
 Reminders  own Gmail/SMTP       fills fields & pauses    your own Lob key
-& .ics     (never rejected      for CAPTCHA/confirm      (one-attempt lock)
-           as 3rd-party!)       + receipt screenshot
+& .ics     after approval       for CAPTCHA/confirm      (one-attempt lock)
+                                + receipt screenshot
             │
             ▼   mail-stop audit (45+ days later)
    Detects senders still mailing after opt-out → recommends next escalation
@@ -64,7 +66,8 @@ Reminders  own Gmail/SMTP       fills fields & pauses    your own Lob key
 git clone https://github.com/maam00/mail-stop-kit.git
 cd mail-stop-kit
 python3 -m venv .venv
-.venv/bin/python -m pip install .
+. .venv/bin/activate
+python -m pip install .
 # Optional: pip install ".[browser]" && playwright install chromium   # interactive form filler
 # Optional: pip install ".[lob]"                                     # printable PDFs & BYOK Lob letters
 ```
@@ -83,7 +86,8 @@ mail-stop routes --search uline
 # 1. Initialize private workspace (0700 dir, 0600 files, outside any Git repo)
 mail-stop init --data ~/.local/share/mail-stop
 
-# 2. One-command daily pipeline: read-only IMAP pull -> BYOK Vision OCR -> Recurrence Audit -> Morning Brief -> 1-Tap UI
+# 2. This example sends envelope images to Gemini. For local analysis, run
+# Ollama locally and replace --vision gemini with --vision ollama.
 export MAIL_STOP_IMAP_PASSWORD="your-gmail-app-password"
 export GEMINI_API_KEY="your-key"   # or OPENAI_API_KEY / ANTHROPIC_API_KEY / --vision ollama
 mail-stop run --data ~/.local/share/mail-stop \
