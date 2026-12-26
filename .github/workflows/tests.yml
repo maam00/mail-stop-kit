@@ -26,7 +26,9 @@ jobs:
             python: '3.11'
           - os: ubuntu-latest
             python: '3.14'
-          - os: macos-latest
+          # Push checks use Intel to avoid hosted ARM capacity timeouts.
+          # Pull requests and manual runs retain Apple Silicon coverage.
+          - os: ${{ github.event_name == 'push' && 'macos-26-intel' || 'macos-latest' }}
             python: '3.14'
           - os: windows-latest
             python: '3.14'
