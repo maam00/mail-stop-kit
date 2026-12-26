@@ -97,7 +97,9 @@ class IngestTests(unittest.TestCase):
         mail_path = self.ws / "mail.json"
         sources_path = self.ws / "sources.json"
         for path in (mail_path, sources_path):
-            path.write_text(path.read_text().replace(ident, legacy))
+            # Emulate a legacy Windows workspace even on macOS and Linux.
+            path.write_text(path.read_text(encoding="utf-8").replace(ident, legacy),
+                            encoding="utf-8", newline="\r\n")
         (self.ws / "images" / (ident + ".jpg")).rename(self.ws / "images" / (legacy + ".jpg"))
         mail = json.loads(mail_path.read_text())
         mail[0].update(sender="Example", reviewed_fields=["sender"], observation_type="physical")
@@ -109,6 +111,17 @@ class IngestTests(unittest.TestCase):
         self.assertEqual(json.loads(mail_path.read_text()), mail)
         self.assertEqual(sources_path.read_bytes(), sources)
         self.assertEqual(len(list((self.ws / "images").iterdir())), 1)
+
+    def test_reimport_repairs_missing_source_even_without_a_new_piece(self):
+        scan = self.root / "synthetic.jpg"
+        scan.write_bytes(FAKE_JPEG)
+        ident, = ingest_path(scan, self.ws)["added_ids"]
+        path = self.ws / "sources.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text('{"schema_version":1,"items":{}}', encoding="utf-8")
+        self.assertEqual(ingest_path(scan, self.ws)["added_count"], 0)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["items"][ident],
+                         original["items"][ident])
 
     def test_can_initialize_from_staged_scans_and_refresh_household(self):
         source = self.root / "fictional.jpg"

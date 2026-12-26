@@ -531,6 +531,7 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
     # keep address empty unless explicitly supplied, and NEVER mark it in reviewed_fields.
     candidate_files = sorted(src.rglob("*")) if src.is_dir() else [src]
     added_ids = []
+    repaired_source = False
     skipped_duplicates = 0
     filtered_nonmail_total = 0
     emails_processed = 0
@@ -538,13 +539,14 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
     images_processed = 0
 
     def register(piece, source_meta):
-        nonlocal skipped_duplicates
+        nonlocal skipped_duplicates, repaired_source
         if default_address and not piece["address"]:
             piece = validate_piece({**piece, "address": default_address})
         if piece["id"] in existing_ids:
             skipped_duplicates += 1
             if piece["id"] not in sources["items"]:
                 sources["items"][piece["id"]] = source_meta
+                repaired_source = True
             return
         existing_pieces.append(piece)
         existing_ids.add(piece["id"])
@@ -598,7 +600,10 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
             register(piece, meta)
 
     _write_private_json(folder / "mail.json", existing_pieces)
-    _write_private_json(folder / "sources.json", sources)
+    # Revalidate mail above, but preserve unchanged source records byte for
+    # byte on duplicate imports, including legacy Windows line endings.
+    if added_ids or repaired_source:
+        _write_private_json(folder / "sources.json", sources)
     return {
         "workspace": str(folder),
         "mail_file": str(folder / "mail.json"),
