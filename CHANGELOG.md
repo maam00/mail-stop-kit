@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0rc2 — local release candidate
+
+- Look up a public sender offline or check one envelope without setting up an account, a ledger or a JSON file. Save only a reviewed ad with explicit confirmation.
+- Preview the private roster before setup. Distinguish new and existing cases, use numbered menus and record the date and route of an outside request. Label the 45-day fallback as a reminder.
+- Exclude a mistaken ad from future counts while retaining the original observation, receipt and attempt history. A draft with no active evidence stays archived.
+- Hold more kinds of financial, medical, tax and service notices for review. Distinguish exact sender labels from aliases and narrow short searches such as AT&T.
+- The new workflows run offline. No analytics or household reporting service is included.
+
 ## 0.4.0rc1 — local release candidate
 
 - Try a 65-day synthetic mailbox with `python3 -m mail_stop demo`. Resume the original day-50 case history in a fresh process, then remove the only late ad with `--without-late`.

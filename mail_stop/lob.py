@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from .ledger import canonical, now
+from .ledger import Ledger, canonical, now
 from .letter_pdf import render_letter
 from .policy import InputError, address_key, exact_keys, normalize, text, require_dispatch_evidence
 from .routes import postal_route
@@ -126,12 +126,13 @@ def integrity(row):
     return manifest
 
 
-def eligible(db, request_id):
+def eligible(db, request_id, *, clock=None):
     if db.execute("SELECT 1 FROM lob_jobs WHERE request_id=? AND mode='live' AND claimed_at IS NOT NULL", (request_id,)).fetchone():
         raise InputError("A real Lob submission is already claimed for this request. Reconcile it instead of starting another attempt.")
     events = [json.loads(r[0]) for r in db.execute("SELECT payload FROM events WHERE request_id=? ORDER BY sequence", (request_id,))]
     if any(e["kind"] in {"submitted", "uncertain", "closed"} for e in events):
         raise InputError("This request has an outside submission, uncertainty or closure. Reconcile that history instead of starting another send.")
+    Ledger.check_corrections(db, request_id, events, today=(clock or datetime.now(timezone.utc)).date())
 
 
 def prepare(ledger, request_id, addresses, *, mode="test", service="none", price=None, replace=False, clock=None):
@@ -175,7 +176,7 @@ def prepare(ledger, request_id, addresses, *, mode="test", service="none", price
     ident = "ms_" + digest((request_id + ":" + mode).encode())[:32]
     with ledger.db() as db:
         db.execute("BEGIN IMMEDIATE")
-        eligible(db, request_id)
+        eligible(db, request_id, clock=clock)
         old = db.execute("SELECT * FROM lob_jobs WHERE id=?", (ident,)).fetchone()
         if old:
             if old["state"] in LOCKED or old["claimed_at"]:
@@ -245,7 +246,7 @@ def approve(ledger, ident, checksum, *, reviewed=False, accept_variable_price=Fa
         db.execute("BEGIN IMMEDIATE")
         row = row_for(db, ident)
         manifest = integrity(row)
-        eligible(db, row["request_id"])
+        eligible(db, row["request_id"], clock=clock)
         check_route_snapshot(db, row, manifest, clock)
         if row["state"] not in {"prepared", "approved"} or row["claimed_at"]:
             raise InputError("A claimed mailing cannot be approved again or resent.")
@@ -370,7 +371,7 @@ def send(ledger, ident, key_file, *, allow_live=False, transport=None, clock=Non
         db.execute("BEGIN IMMEDIATE")
         row = row_for(db, ident)
         manifest = integrity(row)
-        eligible(db, row["request_id"])
+        eligible(db, row["request_id"], clock=clock)
         check_route_snapshot(db, row, manifest, clock)
         approval = json.loads(row["approval"]) if row["approval"] else {}
         if row["state"] != "approved" or row["claimed_at"] or approval.get("digest") != row["digest"] or not approval.get("reviewed_pdf_addresses_service"):

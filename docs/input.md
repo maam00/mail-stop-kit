@@ -1,5 +1,7 @@
 # Input format
 
+For one envelope, [use the interactive check](assistant-start.md) without editing JSON. The format below is for staged batches or custom imports.
+
 Keep household data in a private, unsynced directory outside this repository. [Examples](../examples/) use fictional people and addresses. A person checks each field before using it in a request. The optional [ingestion and extraction commands](safety-and-limits.md) never count as human confirmation.
 
 A new scan starts unconfirmed. A filename or modification date is only a suggestion. Confirm the date you actually received the piece. An Informed Delivery image stays a preview, even if someone edits its description. Keep the local `sources.json` sidecar alongside the original staged records. Create a separate physical observation if the envelope arrives. Exclude logos, advertising inserts beside a preview and package notifications.
@@ -54,4 +56,6 @@ Recognized endorsements: Return Service Requested, Address Service Requested, Ch
 
 `reviewed_fields` accepts sender, recipient, address, kind, evidence, mail_class and endorsements. Each new delivery needs a unique `id`. Reimporting identical image bytes under a different name reuses the original scan. Different photographs of the same piece may need manual deduplication. A date, source or target change on a saved ad can block a batch. Review the original locally before saving. Correcting a source file does not erase evidence already saved in the ledger. Changed draft wording for the same target is refused rather than silently overwriting history; this release has no draft-revision command. Review the existing case before changing scope.
 
-Inputs are limited to 1,000 pieces and 2 MB per file. Extra fields and unsupported types are rejected. Short strings, strict enums and deterministic rules make invalid inputs visible; they do not prove a model read an envelope correctly. Keep uncertain OCR out of the reviewed fields.
+**If a saved piece was never an ad**, run `python3 -m mail_stop correct --data DIR` privately. [Excluding the observation](outcomes.md) keeps its original history and permanently removes that ID from advertising evidence. This leaves `mail.json` untouched. Correct any staged copy under its original ID and run a read-only review before saving. A stale copy still marked as an ad can block the batch.
+
+Inputs are limited to 1,000 pieces and 2 MB per file. Extra fields and unsupported types are rejected. Short strings, strict enums and deterministic rules make invalid inputs visible. They do not prove a model read an envelope correctly. Keep uncertain OCR out of the reviewed fields.

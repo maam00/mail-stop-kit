@@ -10,10 +10,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .policy import InputError, normalize, observation_type, text
+from .policy import InputError, normalize, observation_type, require_dispatch_evidence, text
 
 EVENTS = {"submitted", "uncertain", "acknowledged", "change_reported", "mail_observed", "test_submitted", "closed", "confirmation_completed"}
 SOURCES = {"user_report", "provider_message", "selected_envelope", "selected_digest", "local_note"}
+AD_CASES = {"occupant", "household", "former_resident"}
+# Intentionally outside EVENTS. Only correct_observation can append this event.
+CORRECTION = "observation_corrected"
 
 
 def canonical(value):
@@ -56,7 +59,7 @@ def summary(events, mailings=()):
     labels = {"submitted": "submission_recorded", "uncertain": "submission_uncertain", "acknowledged": "provider_acknowledged",
               "change_reported": "provider_reported_change", "test_submitted": "test_only", "closed": "closed_by_user"}
     for event in events:
-        if event["kind"] == "confirmation_completed":
+        if event["kind"] in {"confirmation_completed", CORRECTION}:
             continue
         if event["kind"] == "mail_observed":
             if latest_observation is None or event["observed_on"] >= latest_observation["observed_on"]:
@@ -186,7 +189,7 @@ class Ledger:
         if row and row["payload"] != payload:
             prior = json.loads(row["payload"])
             # A sender's casing on a later label cannot rewrite the saved draft.
-            equivalent = (request["kind"] in {"household", "occupant", "former_resident"}
+            equivalent = (request["kind"] in AD_CASES
                           and normalize(prior["sender"]) == normalize(request["sender"])
                           and dict(request, sender=prior["sender"]) == prior)
             if not equivalent:
@@ -202,7 +205,19 @@ class Ledger:
     def add(self, request, observations):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if request["kind"] in AD_CASES:
+                observations = list(observations)
+                corrected = self._corrected_ids(db)
+                if any(piece["id"] in corrected for piece in observations):
+                    raise InputError("A corrected observation cannot be reused as an ad.")
             return self._add(db, request, observations)
+
+    @staticmethod
+    def _corrected_ids(db):
+        # Observation IDs identify individual pieces across this household.
+        # Changing the sender, target or date cannot restore a corrected ad.
+        events = (json.loads(row[0]) for row in db.execute("SELECT payload FROM events"))
+        return {event["piece_id"] for event in events if event["kind"] == CORRECTION}
 
     @staticmethod
     def _conflicts(db, plan_value):
@@ -211,15 +226,22 @@ class Ledger:
         conflicts = set()
         if not staged:
             return []
+        corrected = Ledger._corrected_ids(db)
         for record in db.execute("SELECT request_id, o.payload, r.payload AS request "
                                  "FROM observations o JOIN requests r ON o.request_id=r.id"):
-            if json.loads(record["request"])["kind"] not in {"occupant", "household", "former_resident"}:
+            if json.loads(record["request"])["kind"] not in AD_CASES:
                 continue
             original = json.loads(record["payload"])
             if original["id"] not in staged:
                 continue
             number, current = staged[original["id"]]
             piece = current["piece"]
+            if original["id"] in corrected:
+                # A corrected, protected piece may remain in the staged batch.
+                # It can never supply fresh advertising evidence on replay.
+                if current["request"]:
+                    conflicts.add(number)
+                continue
             if ((current["request"] or {}).get("id") != record["request_id"]
                     or piece.get("received_on") != original.get("received_on")
                     or observation_type(piece) != observation_type(original)):
@@ -248,13 +270,55 @@ class Ledger:
         return [dict(json.loads(row["payload"]), recorded_at=row["created_at"])
                 for row in db.execute("SELECT payload,created_at FROM events WHERE request_id=? ORDER BY sequence", (ident,))]
 
+    @staticmethod
+    def _observations(db, ident, events):
+        corrected = {event["piece_id"] for event in events if event["kind"] == CORRECTION}
+        active, excluded = [], []
+        for row in db.execute("SELECT payload FROM observations WHERE request_id=? ORDER BY created_at,hash", (ident,)):
+            piece = json.loads(row[0])
+            (excluded if piece["id"] in corrected else active).append(piece)
+        return active, excluded
+
+    def correct_observation(self, case_id, piece_id):
+        """Permanently exclude one saved ad ID, retaining all snapshots and receipts."""
+        if self.read_only:
+            raise InputError("A read-only ledger cannot record a correction.")
+        case_id = text(case_id, "Case ID", 400)
+        piece_id = text(piece_id, "Observation ID", 400)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM requests WHERE id=?", (case_id,)).fetchone()
+            if not row or json.loads(row[0])["kind"] not in AD_CASES:
+                raise InputError("Choose a saved advertising case for this correction.")
+            active, excluded = self._observations(db, case_id, self._events(db, case_id))
+            if any(piece["id"] == piece_id for piece in excluded):
+                return False
+            if not any(piece["id"] == piece_id for piece in active):
+                raise InputError("No saved observation with that ID belongs to this advertising case.")
+            event = {"kind": CORRECTION, "source": "user_report", "piece_id": piece_id,
+                     "evidence": "Excluded from advertising evidence by the user."}
+            payload = canonical(event)
+            digest = hashlib.sha256((case_id + payload).encode()).hexdigest()
+            db.execute("INSERT INTO events(hash,request_id,payload,created_at) VALUES(?,?,?,?)",
+                       (digest, case_id, payload, now()))
+        return True
+
+    @staticmethod
+    def check_corrections(db, ident, events, *, today=None):
+        """Recheck a correction that may have landed between preview and claim."""
+        if any(event["kind"] == CORRECTION for event in events):
+            request = json.loads(db.execute("SELECT payload FROM requests WHERE id=?", (ident,)).fetchone()[0])
+            active, _ = Ledger._observations(db, ident, events)
+            require_dispatch_evidence({"request": request, "observations": active}, today=today)
+
     def get(self, ident):
         with self.db() as db:
+            db.execute("BEGIN")  # Events and their observations must share a snapshot.
             row = db.execute("SELECT payload,created_at FROM requests WHERE id=?", (ident,)).fetchone()
             if row is None:
                 raise InputError("No request with that ID exists in this ledger.")
             events = self._events(db, ident)
-            observations = [json.loads(item[0]) for item in db.execute("SELECT payload FROM observations WHERE request_id=? ORDER BY created_at,hash", (ident,))]
+            observations, excluded = self._observations(db, ident, events)
             mailings = []
             for item in db.execute("SELECT id,mode,state,claimed_at,manifest FROM lob_jobs WHERE request_id=? ORDER BY created_at", (ident,)):
                 mailing = dict(item)
@@ -263,7 +327,8 @@ class Ledger:
                     mailing["route_snapshot"] = json.loads(manifest).get("route_snapshot")
                 mailings.append(mailing)
             return {"request": json.loads(row["payload"]), "created_at": row["created_at"], "events": events,
-                    "observations": observations, "summary": summary(events, mailings), "lob_mailings": mailings,
+                    "observations": observations, "excluded_observations": excluded,
+                    "summary": summary(events, mailings), "lob_mailings": mailings,
                     "routes": [dict(json.loads(r["payload"]), recorded_at=r["created_at"]) for r in db.execute(
                         "SELECT payload,created_at FROM routes WHERE request_id=? ORDER BY sequence", (ident,))]}
 
@@ -277,10 +342,22 @@ class Ledger:
         event = validate_event("uncertain", "local_note", evidence, reference=reference)
         return self._record(ident, event, claim=True, expected_route=expected_route)
 
-    def record(self, ident, event):
+    def record(self, ident, event, *, receipt_route_id=None, review_on=None):
         # Revalidate for Python callers as well as the CLI.
         event = validate_event(event.get("kind"), event.get("source"), event.get("evidence"),
                                event.get("observed_on"), event.get("reference"))
+        if receipt_route_id is not None or review_on is not None:
+            from .routes import day, template, validate
+            if event["kind"] != "submitted" or event["source"] != "user_report":
+                raise InputError("Choose receipt timing only when reporting a completed request.")
+            if review_on is not None:
+                if day(review_on) < day(event.get("observed_on", now()[:10])):
+                    raise InputError("Choose a review date on or after the submission.")
+                event["review_on"] = review_on
+            if receipt_route_id is not None:
+                # A stated match is timing evidence only. It can never authorize contact.
+                known = template(receipt_route_id)
+                event["receipt_route"] = validate(known, self.get(ident)["request"])
         return self._record(ident, event)
 
     def _record(self, ident, event, *, claim=False, expected_route=None):
@@ -300,6 +377,8 @@ class Ledger:
             state = summary(events, mailings)["state"]
             if claim and ("uncertain" in prior or "submitted" in prior or "closed" in prior or native_claimed):
                 raise InputError("This case is closed or already has an attempt. Reconcile it instead of retrying.")
+            if claim:
+                self.check_corrections(db, ident, events)
             if expected_route is not None:
                 route = db.execute("SELECT payload FROM routes WHERE request_id=? ORDER BY sequence DESC LIMIT 1", (ident,)).fetchone()
                 expected = {k: v for k, v in expected_route.items() if k != "recorded_at"}
@@ -323,5 +402,7 @@ class Ledger:
                 revision = db.execute("SELECT COUNT(*) FROM routes WHERE request_id=?", (ident,)).fetchone()[0]
                 event["route_revision"] = next((e["route_revision"] for e in events
                                                 if e["kind"] == "uncertain" and "route_revision" in e), revision)
+                if event["route_revision"] and event.get("receipt_route"):
+                    raise InputError("The attempt already has a recorded route. Check the original receipt.")
             db.execute("INSERT INTO events(hash,request_id,payload,created_at) VALUES(?,?,?,?)", (digest, ident, canonical(event), now()))
         return True

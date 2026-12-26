@@ -6,7 +6,9 @@ You can review US physical mail without an inbox connection or a model. The kit 
 
 | Choice | Exposure |
 |---|---|
-| `demo`, `setup`, `ingest`, `review`, `status`, `prepare`, `followup` | The CLI makes no network calls. Ingestion copies chosen files locally. Setup, full reports and drafts can expose names and addresses on screen. |
+| `lookup` and `check` without a workspace | Offline. No case saved. Use a public company name and brief exterior wording only. Your shell and terminal can retain commands and output. |
+| `check --data DIR`, `setup`, `track`, `correct` | Offline. Run in a private terminal. These can display household details and store unencrypted records after confirmation. Excluding an ad preserves the original text and history. |
+| `demo`, `ingest`, `review`, `status`, `prepare`, `followup` | The CLI makes no network calls. Ingestion copies chosen files locally. Full reports and drafts can expose names and addresses on screen. |
 | An AI assistant, including a local stdio MCP connection | The MCP server makes no network requests. Its client can send prompts, paths, tool inputs and outputs to a model provider. Use fictional data to try it first. |
 | `ui` | Serves private records and staged images to the local browser over loopback HTTP. Links you open can contact outside websites. Close the server after review. Do not expose the port or use a shared computer. |
 | `pull` or `run --imap-host` | Contacts the selected IMAP server, searches for digests, reads messages in read-only mode and stores raw email and extracted images. Sender search cannot authenticate a message. |
@@ -24,7 +26,7 @@ Keep a dedicated directory outside Git and synced folders. On POSIX the kit uses
 
 The workspace can contain household names, addresses, raw digests, image copies, original paths, transcription, drafts, event evidence, receipts and letter PDFs. No automatic expiry runs. An empty staged list does not erase history. Stop the server before managing files. When finished, remove the dedicated workspace using your operating system after checking whether outstanding attempts need reconciliation. Exports, source files, agent history, provider copies, synced reminders and backups must be managed separately. Deleting history loses duplicate protection.
 
-`status` and `review` minimize output. Stable case IDs can link sessions and may be guessable from household facts. Never publish them as anonymous records. Full reports and `show` contain more detail. Treat envelope text and links as untrusted.
+`status` and `review` use case numbers in the terminal. Their `--json` output includes stable case IDs that can link sessions and may be guessable from household facts. Never publish them as anonymous records. Full reports and `show` contain more detail. Treat envelope text and links as untrusted.
 
 ## What the rules cannot decide
 

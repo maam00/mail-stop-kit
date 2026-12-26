@@ -11,8 +11,8 @@ Former-resident advertising corrections are manual only. For household or occupa
 First create a reviewed draft with `prepare`, `office-draft` or `household-kit`. Advertising drafts additionally need an explicitly verified postal route with completed prerequisites (`attach-route`); email/form routes cannot be silently replaced by paid letters. The route snapshot is bound to the preview and checked again at approval and sending. A physical enclosure such as a catalog label is unsupported by this renderer; those routes remain manual. A wet signature, provider form or altered-document requirement also needs a separately reviewed manual route; the fixed renderer does not satisfy it. Household kits use the current household as destination, and office letters retain their separate verified office destination. Store real inputs outside this repository. Create an addresses JSON like `examples/lob-addresses.json`, replacing its fictional values privately. Use the verified organization's postal destination, not the former resident's forwarding address. The `from` name is the authorized current occupant, not an impersonation of a former resident. `destination_verified` records your check; the kit is not an address-verification service.
 
 ```sh
-mail-stop lob-prepare DRAFT_ID --addresses PRIVATE_ADDRESSES.json --data PRIVATE_FOLDER
-mail-stop lob-preview MAILING_ID --data PRIVATE_FOLDER
+python3 -m mail_stop lob-prepare DRAFT_ID --addresses PRIVATE_ADDRESSES.json --data PRIVATE_FOLDER
+python3 -m mail_stop lob-preview MAILING_ID --data PRIVATE_FOLDER
 ```
 
 Both commands stay local. Open the returned PDF and inspect the entire manifest. PDF text is escaped and rendered locally, with no remote assets, hidden attachments or generated signature. Supported: US letter paper, black-and-white, single-sided, USPS First-Class, operational use, one to five content pages, domestic states/DC. Unsupported font characters stop generation rather than silently changing a name.
@@ -44,8 +44,8 @@ This refuses to overwrite an existing file. The adapter reads only the path you 
 Use the full digest returned by `lob-preview`. The person must review the PDF, destination and return addresses, service and pricing before these flags are set. An agent must obtain specific approval from the human; flags cannot prove consent happened.
 
 ```sh
-mail-stop lob-approve MAILING_ID --digest EXACT_DIGEST --reviewed-pdf-addresses-service --data PRIVATE_FOLDER
-mail-stop lob-send MAILING_ID --key-file PRIVATE_TEST_KEY_FILE --data PRIVATE_FOLDER
+python3 -m mail_stop lob-approve MAILING_ID --digest EXACT_DIGEST --reviewed-pdf-addresses-service --data PRIVATE_FOLDER
+python3 -m mail_stop lob-send MAILING_ID --key-file PRIVATE_TEST_KEY_FILE --data PRIVATE_FOLDER
 ```
 
 The second command makes a real test-mode API request. It transmits letter/address data to Lob but creates no physical mail or charges. Use fictional content for qualification. This repository's tests do **not** run that command against Lob. Success is labeled **Test accepted**, never mailed or delivered.
@@ -74,9 +74,9 @@ The check must be within 24 hours at preparation, approval **and sending**. Page
 **The estimate is not an enforceable cap.** Lob's create-letter API exposes no maximum-charge field. The account owner accepts applicable actual charges, which may differ. If the person requires a hard cap, do not use this live path.
 
 ```sh
-mail-stop lob-prepare DRAFT_ID --addresses PRIVATE_ADDRESSES.json --mode live --service none --price PRIVATE_PRICE.json --data PRIVATE_FOLDER
-mail-stop lob-approve LIVE_MAILING_ID --digest EXACT_LIVE_DIGEST --reviewed-pdf-addresses-service --accept-variable-price --data PRIVATE_FOLDER
-mail-stop lob-send LIVE_MAILING_ID --key-file PRIVATE_LIVE_KEY_FILE --allow-live --data PRIVATE_FOLDER
+python3 -m mail_stop lob-prepare DRAFT_ID --addresses PRIVATE_ADDRESSES.json --mode live --service none --price PRIVATE_PRICE.json --data PRIVATE_FOLDER
+python3 -m mail_stop lob-approve LIVE_MAILING_ID --digest EXACT_LIVE_DIGEST --reviewed-pdf-addresses-service --accept-variable-price --data PRIVATE_FOLDER
+python3 -m mail_stop lob-send LIVE_MAILING_ID --key-file PRIVATE_LIVE_KEY_FILE --allow-live --data PRIVATE_FOLDER
 ```
 
 Live send submits a paid printing request and can incur charges. A matching receipt is **Submitted to Lob**. Rendering, printing, postal handoff, delivery and correction are separate facts. A resource with rendering failure is still an existing resource; do not blindly send another.
@@ -86,8 +86,8 @@ Before any claim, a stale estimate or changed address/service can be replaced wi
 ## Reconcile uncertainty; never retry a POST
 
 ```sh
-mail-stop lob-status MAILING_ID --data PRIVATE_FOLDER
-mail-stop lob-reconcile MAILING_ID --key-file SAME_PRIVATE_KEY_FILE --data PRIVATE_FOLDER
+python3 -m mail_stop lob-status MAILING_ID --data PRIVATE_FOLDER
+python3 -m mail_stop lob-reconcile MAILING_ID --key-file SAME_PRIVATE_KEY_FILE --data PRIVATE_FOLDER
 ```
 
 Status is local. Reconcile reads the known resource, or lists only resources with this exact metadata ID. It requires one matching resource, digest and addresses. No match, multiple matches, changed addresses or account/key mismatch leave the send lock intact. No match does **not** prove nothing was accepted. Rotated keys require manual account/provider review rather than bypassing the check.

@@ -12,7 +12,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from . import __version__
-from .workspace import ledger_dir as _resolve_ledger_dir, prepare, handoff
+from .workspace import ledger_dir as _resolve_ledger_dir, prepare, handoff, ensure_active
 from .audit import audit_recurrence, render_audit_markdown
 from .brief import build_brief, render_ics, render_markdown, render_reminders_applescript
 from .execute import execute_email, execute_form
@@ -289,6 +289,7 @@ def _call_tool(name: str, args: dict) -> dict:
 
     if name == "mail_stop_export_draft":
         entry = Ledger(_resolve_ledger_dir(args["data_dir"]), read_only=True).get(args["draft_id"])
+        ensure_active(entry)
         req = entry["request"]
         lines = ["DRAFT — review the recipient, wording, and official contact route before sending.", ""]
         if req["destination"]:

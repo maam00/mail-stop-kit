@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import webbrowser
@@ -60,12 +61,22 @@ def _load_plan(household_path, mail_path):
 def _prompt_init():
     print("Mail Stop Kit — local private workspace setup (stored locally with 0700/0600 permissions).\n", file=sys.stderr)
     line1 = input("Street address (include unit/apt if applicable): ").strip()
-    line2 = input("City, State ZIP: ").strip()
-    address = f"{line1}\n{line2}" if line2 else line1
+    line2 = input("City, state and ZIP on ONE line (Example, OR 97000): ").strip()
+    if not line1 or not re.fullmatch(r".+?[, ]+\s*[A-Za-z]{2}\s+\d{5}(?:-\d{4})?", line2):
+        raise InputError("Use one street line, then a single city, two-letter state and ZIP line like Example, OR 97000. Nothing saved.")
+    address = f"{line1}\n{line2}"
     res_raw = input("Current household residents (comma-separated): ").strip()
     residents = [x.strip() for x in res_raw.split(",") if x.strip()]
     former_raw = input("Confirmed former residents (comma-separated, optional): ").strip()
     former = [x.strip() for x in former_raw.split(",") if x.strip()]
+    if any(not field.isprintable() for field in [line1, line2, *residents, *former]):
+        raise InputError("Check for nonprinting characters. Nothing saved.")
+    print("Private preview · stored locally without encryption", file=sys.stderr)
+    print(f"{line1} / {line2}", file=sys.stderr)
+    print("Current residents:", ", ".join(residents) or "(none)", file=sys.stderr)
+    print("Confirmed former residents:", ", ".join(former) or "(none)", file=sys.stderr)
+    if input("Type SAVE to confirm these exact details: ").strip() != "SAVE":
+        raise InputError("Setup canceled. Nothing saved.")
     return address, residents, former
 
 
@@ -75,6 +86,18 @@ def parser():
     )
     root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="command", required=True)
+
+    lookup = commands.add_parser("lookup", help="Find public sender instructions offline. No workspace needed.")
+    lookup.add_argument("sender", nargs="+", help="Printed sender or keyword. Quote names like 'AT&T'.")
+    lookup.add_argument("--channel", choices=("form", "email", "phone", "postal"))
+    check = commands.add_parser("check", help="Check one envelope interactively. Nothing saved by default.")
+    check.add_argument("--sender", help="Public sender label only.")
+    check.add_argument("--data", help="Offer to track a reviewed ad in your private workspace.")
+    for action, description in (("track", "Inspect drafts and record manual outcomes privately."),
+                                ("correct", "Exclude a mistaken ad from follow-ups and keep its history.")):
+        cmd = commands.add_parser(action, help=description)
+        cmd.add_argument("--data", required=True, help="Private workspace. Shows household information on screen.")
+        cmd.add_argument("--case", type=int, help="Current number from status. Check the displayed case before continuing.")
 
     demo = commands.add_parser("demo", help="Replay 65 days of fictional mail offline. No setup or accounts.")
     demo.add_argument("--stage", choices=("start", "resume", "all"), default="all")
@@ -209,7 +232,9 @@ def parser():
             p.add_argument("--source", required=True, choices=sorted(SOURCES))
             p.add_argument("--evidence", required=True, help="Short factual note; do not paste credentials.")
             p.add_argument("--reference", help="Optional non-secret provider/message reference. Never fetched.")
-            p.add_argument("--observed-on", help="Date of the selected envelope/digest observation, YYYY-MM-DD.")
+            p.add_argument("--observed-on", help="Actual submission or observation date, YYYY-MM-DD.")
+            p.add_argument("--receipt-route", help="Exact directory ID used for a reported submission. Timing only.")
+            p.add_argument("--review-on", help="Your optional local review date for a reported submission, YYYY-MM-DD.")
     kit = commands.add_parser("household-kit", help="Prepare two paper mailbox notes to print or mail to a current resident.")
     kit.add_argument("--household", required=True)
     kit.add_argument("--recipient", required=True, help="A confirmed current resident who will receive the paper kit.")
@@ -263,7 +288,16 @@ def main(argv=None):
                 pass
     args = parser().parse_args(argv)
     try:
-        if args.command == "demo":
+        if args.command == "lookup":
+            from .lookup import render_lookup
+            print(render_lookup(" ".join(args.sender), channel=args.channel))
+        elif args.command == "check":
+            from .guided import check
+            check(data=args.data, sender=args.sender)
+        elif args.command in {"track", "correct"}:
+            from .tracking import track
+            track(args.data, number=args.case, correction=args.command == "correct")
+        elif args.command == "demo":
             from .demo import run_demo, render_demo
             try:
                 result = run_demo(data=Path(args.data).expanduser() if args.data else None,
@@ -297,7 +331,7 @@ def main(argv=None):
             result = init_workspace(args.data, address=address, residents=residents, former_residents=former, force=args.force)
             if args.command == "setup":
                 result = {"initialized": True, "external_actions": 0,
-                          "next": "Add selected evidence locally in mail.json or with ingest, then run review --data DIR."}
+                          "next": "Check a paper ad with python3 -m mail_stop check --data DIR or use ingest for a selected photo."}
             output(result)
         elif args.command == "pull":
             from .imap_pull import pull_informed_delivery
@@ -541,7 +575,10 @@ def main(argv=None):
             elif args.command == "show":
                 output(ledger.get(args.id))
             elif args.command == "export":
-                request = ledger.get(args.id)["request"]
+                from .workspace import ensure_active
+                entry = ledger.get(args.id)
+                ensure_active(entry)
+                request = entry["request"]
                 print("DRAFT — review the recipient, wording, and official contact route before sending.\n")
                 if request["destination"]:
                     print(f"To: {request['destination']['name']}\n{request['destination']['address']}\n")
@@ -550,10 +587,13 @@ def main(argv=None):
                 print(f"Subject: {request['subject']}\n\n{request['body']}")
             elif args.command == "record":
                 event = validate_event(args.event, args.source, args.evidence, args.observed_on, args.reference)
-                added = ledger.record(args.id, event)
+                added = ledger.record(args.id, event, receipt_route_id=args.receipt_route, review_on=args.review_on)
                 output({"event_added": added, "summary": ledger.get(args.id)["summary"]})
         return 0
-    except (EOFError, InputError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
+    except (EOFError, KeyboardInterrupt):
+        print("Interrupted. Check the local history before trying again.", file=sys.stderr)
+        return 2
+    except (InputError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
         # Do not echo bad JSON, source observations, or SQL with household data.
         message = str(exc) if isinstance(exc, InputError) else "Unable to read input or private ledger. Check paths, JSON syntax, and permissions."
         print(f"mail-stop: {message}", file=sys.stderr)

@@ -1,10 +1,26 @@
-# Verified contact routes and local next steps
+# Find an advertiser’s instructions
+
+Run a lookup from the repository folder with Python 3.11+. No workspace, account or installation needed.
+
+```sh
+python3 -m mail_stop lookup "AT&T"
+python3 -m mail_stop lookup "AT&T" --channel phone
+```
+
+The first search shows the form and phone options. The second narrows it to phone. Read the eligibility, steps, source URL, date and estimated processing time. Verify the current official instructions yourself before acting. These commands do not open a page, make a call, save a case or attach a route.
+
+Search can suggest a related brand. For example, `python3 -m mail_stop lookup Comcast` can bring up Xfinity. A possible alias is insufficient to attach that route to a Comcast label. Keep the printed sender intact. For help with a specific envelope, use `python3 -m mail_stop check`.
+
+**Already submitted?** Use [the numbered case menu](outcomes.md) to record the actual date and select the exact route you used if available. This can preserve the applicable timing without editing a file. It does not verify a contact route for future use.
+
+## Inspect the underlying JSON
 
 The directory is public research. A case's route is a separate, explicit operator record. Nothing here looks up a live inbox, navigates a form, calls a number or sends an email.
 
 ```sh
-mail-stop routes
-mail-stop routes --id valpak
+python3 -m mail_stop routes
+python3 -m mail_stop routes --search "AT&T" --channel phone
+python3 -m mail_stop routes --id valpak
 ```
 
 Copy a relevant template to a private JSON file, inspect the current official source, and match its exact sender and scope to the selected piece. Similar branding is insufficient. Do not change a directory ID's purpose, destination, eligibility or required fields to make an unrelated case fit. A separately researched custom route may omit `directory_id`.
@@ -44,9 +60,9 @@ A `researched` record may have unresolved scope/authority. Change to `verified` 
 Keep provider wording about processing in `processing_window` without inventing a due date. `review_on` is an optional date chosen by the user for inspecting evidence, not a provider deadline. If the actual flow requires confirmation, set `confirmation_required` and later record that completed step. Directory templates do not assume an email-verification requirement merely because a form exists.
 
 ```sh
-mail-stop attach-route DRAFT_ID --route PRIVATE_ROUTE.json --data PRIVATE_FOLDER
-mail-stop next --data PRIVATE_FOLDER
-mail-stop next --id DRAFT_ID --data PRIVATE_FOLDER
+python3 -m mail_stop attach-route DRAFT_ID --route PRIVATE_ROUTE.json --data PRIVATE_FOLDER
+python3 -m mail_stop next --data PRIVATE_FOLDER
+python3 -m mail_stop next --id DRAFT_ID --data PRIVATE_FOLDER
 ```
 
 Route revisions are append-only. An identical current attachment is a no-op. Old records remain visible in `show`. The kit's local freshness policy requires a source check within 30 days before a route is presented as ready; this interval is a review policy, not a provider rule.
@@ -71,13 +87,14 @@ If the official process requires a physical enclosure, `requires_physical_enclos
 - `waiting`: preserve the existing receipt and inspect subsequent evidence.
 - `review_due`: the user's chosen review date arrived; no automatic failure/resend claim.
 - `review_new_observation`: a reviewed physical ad matched the request after its review window. Inspect the label and receipt.
+- `no_active_ads` means every observation supporting this draft was excluded. Keep it archived unless a separate eligible ad arrives.
 - `waiting_for_household_kit`: a real kit submission exists, but arrival/placement remains unverified.
 - `closed`: user closure takes precedence, even if another observation arrives.
 
 After actually completing a required provider confirmation:
 
 ```sh
-mail-stop record DRAFT_ID --data PRIVATE_FOLDER --event confirmation_completed --source user_report --evidence "I completed the verification step described in the actual provider receipt."
+python3 -m mail_stop record DRAFT_ID --data PRIVATE_FOLDER --event confirmation_completed --source user_report --evidence "I completed the verification step described in the actual provider receipt."
 ```
 
 This requires an existing real submission and does not establish a change or suppression. Test-mode Lob acceptance never makes a real confirmation eligible. The agenda installs no timer, follow-up job or outside contact.

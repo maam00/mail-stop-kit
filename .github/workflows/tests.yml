@@ -46,6 +46,10 @@ jobs:
           python -I -m mail_stop --help
           python -I -m mail_stop playbooks
           python -I -m mail_stop routes --search valpak
+          python -I -m mail_stop lookup "AT&T"
+          python -I -m mail_stop check --help
+          python -I -m mail_stop track --help
+          python -I -m mail_stop correct --help
       - name: Review fictional envelopes and morning brief
         run: |
           python -m mail_stop plan --household examples/household.json --mail examples/mail.json

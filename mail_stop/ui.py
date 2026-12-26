@@ -20,7 +20,7 @@ from .brief import build_brief, render_ics, render_markdown, render_reminders_ap
 from .execute import execute_email, execute_form
 from .ingest import _write_private_json, staged_mail
 from .workspace import ledger_dir as resolve_ledger_dir, prepare
-from .ledger import Ledger, validate_event
+from .ledger import AD_CASES, Ledger, validate_event
 from .policy import InputError, plan, validate_household
 from .routes import attach, next_step, search as search_routes, template as route_template
 
@@ -294,6 +294,7 @@ function decisionClass(d) {
 
 function renderReview() {
   const container = document.getElementById("pieces-list");
+  document.getElementById("btn-prepare").disabled = STATE.conflicts.length > 0;
   if (!STATE.plan.pieces.length) {
     container.innerHTML = `<div class="card"><p class="muted">No staged mail pieces yet. Run <code>mail-stop ingest &lt;eml-or-photos-dir&gt; --data &lt;workspace&gt;</code> to stage envelopes.</p></div>`;
     return;
@@ -320,6 +321,7 @@ function renderReview() {
         <span class="muted">${esc(p.received_on || "date unrecorded")}</span>
       </div>
       <div class="decision ${decisionClass(d)}">${esc(d.reason)}${d.return_note ? "<br>" + esc(d.return_note) : ""}</div>
+      ${row.conflict ? `<div class="decision warn">${esc(row.conflict)}</div>` : ""}
       <div class="split">
         <div class="preview-box">${imgHtml}</div>
         <form class="piece-form" data-idx="${idx}" data-id="${esc(p.id)}">
@@ -404,7 +406,7 @@ function renderReview() {
       };
       try {
         await api("/api/piece", payload);
-        toast("Saved review for " + payload.id);
+        toast("Review saved in staging. Case history is unchanged.");
         await refresh();
       } catch (err) {
         toast("Error: " + err.message);
@@ -414,15 +416,31 @@ function renderReview() {
   });
 }
 
+function renderObservations(item, caseIndex) {
+  if (!item.ad_case) return "";
+  const seen = new Set();
+  const saved = item.observations.map((piece, index) => {
+    const first = !seen.has(piece.id);
+    seen.add(piece.id);
+    return `<li>${esc(piece.received_on || "Undated")} · <code>${esc(piece.id)}</code> · ${esc(piece.evidence)}
+      ${first ? `<button type="button" class="btn btn-correct" data-case="${caseIndex}" data-index="${index}">Exclude this piece from ads</button>` : ""}
+    </li>`;
+  });
+  const excluded = item.excluded_observations.map(piece =>
+    `<li>Excluded · ${esc(piece.received_on || "Undated")} · <code>${esc(piece.id)}</code> · ${esc(piece.evidence)}</li>`);
+  return `<strong>Saved observations</strong><ul>${saved.join("")}${excluded.join("")}</ul>`;
+}
+
 function renderDrafts() {
   const container = document.getElementById("drafts-list");
   if (!STATE.ledger.length) {
     container.innerHTML = `<div class="card"><p class="muted">No drafts saved in the local ledger yet. Confirm pieces in Review Queue, then click <strong>Prepare Eligible Drafts into Ledger</strong>.</p></div>`;
     return;
   }
-  container.innerHTML = STATE.ledger.map(item => {
+  container.innerHTML = STATE.ledger.map((item, caseIndex) => {
     const req = item.request, sum = item.summary, step = item.next_step;
-    const latestRoute = step.next === "ready_for_review" && req.kind !== "former_resident" && item.routes.length ? item.routes[item.routes.length - 1] : null;
+    const ready = !item.archived && step.next === "ready_for_review";
+    const latestRoute = ready && req.kind !== "former_resident" && item.routes.length ? item.routes[item.routes.length - 1] : null;
     let actionLink = "";
     if (latestRoute && latestRoute.channel === "form") {
       actionLink = `<a class="btn primary" href="${esc(latestRoute.destination)}" target="_blank" rel="noopener noreferrer">Open Official Opt-Out Form ↗</a>`;
@@ -432,7 +450,7 @@ function renderDrafts() {
     } else if (latestRoute && latestRoute.channel === "phone") {
       actionLink = `<span class="pill info">Call: ${esc(latestRoute.destination)}</span>`;
     }
-    const suggestions = step.next === "verify_route" ? item.directory_matches || [] : [];
+    const suggestions = !item.archived && step.next === "verify_route" ? item.directory_matches : [];
     const suggestBtns = suggestions.map(s =>
       `<form class="route-review" data-id="${esc(req.id)}" data-dir="${esc(s.directory_id)}">
         <strong>${esc(s.sender_exact)} · ${esc(s.channel)}</strong> ${esc(s.destination)}
@@ -457,9 +475,11 @@ function renderDrafts() {
         <span class="mono">${esc(req.id)}</span>
       </div>
       <div class="muted" style="margin-bottom:8px;">${esc(step.instruction)}</div>
-      <pre>${esc(req.body)}</pre>
+      ${step.review_on ? `<p>Review on ${esc(step.review_on)}</p>` : ""}
+      ${renderObservations(item, caseIndex)}
+      ${item.archived ? '<p>Draft archived. All ad observations were excluded. Keep any receipts.</p>' : `<pre>${esc(req.body)}</pre>`}
       <div class="actions">
-        ${step.next === "ready_for_review" ? `<button class="btn btn-copy" data-text="${esc(req.body)}">Copy Draft</button>` : ""}
+        ${ready ? `<button class="btn btn-copy" data-text="${esc(req.body)}">Copy Draft</button>` : ""}
         ${actionLink}
         ${suggestBtns}
       </div>
@@ -482,12 +502,30 @@ function renderDrafts() {
           <option value="local_note">local_note</option>
         </select>
         <input type="text" name="evidence" placeholder="Short factual note (e.g. Submitted official form)" style="flex:1;min-width:200px;" required>
-        <label>Observation date for mail notes <input type="date" name="observed_on"></label>
+        <label>Actual submission or mail observation date <input type="date" name="observed_on"></label>
+        <label class="hidden">Optional review date for your submission <input type="date" name="review_on" disabled></label>
         <input type="text" name="reference" placeholder="Receipt / ref (optional)" style="max-width:160px;">
         <button type="submit" class="btn">Record Event</button>
       </form>
     </div>`;
   }).join("");
+
+  container.querySelectorAll(".btn-correct").forEach(btn => {
+    const item = STATE.ledger[btn.dataset.case];
+    const piece = item.observations[btn.dataset.index];
+    btn.addEventListener("click", async () => {
+      if (!window.confirm("Permanently exclude this piece and all copies with the same ID from ad counts and drafts? The original and receipts stay in history. Staged mail stays unchanged.")) return;
+      btn.disabled = true;
+      try {
+        const result = await api("/api/correct", {id: item.request.id, piece_id: piece.id, confirmed: true});
+        await refresh();
+        toast(result.correction_added ? "Piece excluded. Original kept. Nothing sent." : "Already excluded. Nothing changed.");
+      } catch (err) {
+        btn.disabled = false;
+        toast("Error: " + err.message);
+      }
+    });
+  });
 
   container.querySelectorAll(".btn-copy").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -517,6 +555,12 @@ function renderDrafts() {
   });
 
   container.querySelectorAll(".record-form").forEach(form => {
+    form.addEventListener("change", () => {
+      const fields = form.elements;
+      const chooseDate = fields.event.value === "submitted" && fields.source.value === "user_report";
+      fields.review_on.disabled = !chooseDate;
+      fields.review_on.parentElement.classList.toggle("hidden", !chooseDate);
+    });
     form.addEventListener("submit", async e => {
       e.preventDefault();
       const fd = new FormData(form);
@@ -526,7 +570,8 @@ function renderDrafts() {
         source: fd.get("source"),
         evidence: fd.get("evidence"),
         reference: fd.get("reference") || null,
-        observed_on: fd.get("event") === "mail_observed" ? fd.get("observed_on") : null,
+        observed_on: ["mail_observed", "submitted"].includes(fd.get("event")) ? fd.get("observed_on") || null : null,
+        review_on: fd.get("review_on") || null,
       };
       try {
         await api("/api/record", body);
@@ -584,7 +629,8 @@ document.querySelectorAll("#tabs button").forEach(btn => {
 document.getElementById("btn-prepare").addEventListener("click", async () => {
   try {
     const res = await api("/api/prepare", {});
-    toast(`Prepared ${res.draft_ids.length} eligible draft(s) into local ledger`);
+    const matched = res.draft_ids.length - res.created.length;
+    toast(`Cases saved · ${res.created.length} new · ${matched} matched. Nothing sent.`);
     await refresh();
   } catch (err) {
     toast("Error: " + err.message);
@@ -640,29 +686,48 @@ class WorkspaceContext:
         household = self.load_household()
         pieces = self.load_mail()
         plan_value = plan(household, pieces)
-        ledger_entries = self.ledger().list() if (self.ledger_dir / "mail-stop.sqlite3").exists() else []
-        brief = build_brief(plan_value, ledger_entries=ledger_entries)
+        ledger = Ledger(self.ledger_dir, read_only=True) if (self.ledger_dir / "mail-stop.sqlite3").exists() else None
+        ledger_entries = ledger.list() if ledger else []
+        conflicts = ledger.conflicts(plan_value) if ledger else []
         audit_report = audit_recurrence(ledger_entries, plan_value=plan_value)
+        excluded = {p["id"] for entry in ledger_entries for p in entry["excluded_observations"]}
+        # Hold conflicting ad drafts on screen, keeping the original staged file
+        # unchanged. The ledger checks again in the write transaction on prepare.
+        for number in conflicts:
+            row = plan_value["pieces"][number - 1]
+            row["conflict"] = (
+                "This piece was excluded. Change its staged kind to match the actual piece before preparing the batch."
+                if row["piece"]["id"] in excluded else
+                "This conflicts with saved mail. Compare the original under Drafts & Execute. If it was never an ad, exclude it there."
+            )
+            if row["request"]:
+                row["request"] = None
+                row["decision"] = dict(row["decision"], route="review", reason="Draft on hold until reviewed.")
+        brief = build_brief(plan_value, ledger_entries=ledger_entries)
         suggestions = {}
         for row in plan_value["pieces"]:
             sender = row["piece"]["sender"]
-            suggestions[row["piece"]["id"]] = search_routes(sender)["routes"] if sender.strip() else []
+            suggestions[row["piece"]["id"]] = search_routes(sender)["routes"] if row["request"] else []
         late = {item["id"] for item in audit_report["repeat_offenders"]}
         enriched_ledger = []
         for entry in ledger_entries:
             sender = entry["request"]["sender"]
+            archived = bool(entry["excluded_observations"] and not entry["observations"])
             matches = [
                 r for r in search_routes(sender)["routes"]
                 if r["sender_exact"].casefold() == sender.casefold()
-            ] if sender.strip() else []
+            ] if sender.strip() and not archived else []
             enriched_ledger.append({
                 **entry,
+                "ad_case": entry["request"]["kind"] in AD_CASES,
+                "archived": archived,
                 "next_step": next_step(entry, late_ids=late),
                 "directory_matches": matches,
             })
         return {
             "household": household,
             "plan": plan_value,
+            "conflicts": conflicts,
             "sources": self.load_sources(),
             "suggestions": suggestions,
             "ledger": enriched_ledger,
@@ -791,6 +856,13 @@ def dispatch_request(
             if path == "/api/prepare":
                 result = prepare(ctx.ledger(), plan(ctx.load_household(), ctx.load_mail()))
                 return json_response(HTTPStatus.OK, {**result, "submitted": False})
+            if path == "/api/correct":
+                if set(body) != {"id", "piece_id", "confirmed"} or body.get("confirmed") is not True:
+                    raise InputError("Choose a saved piece and explicitly confirm its permanent exclusion.")
+                if not (ctx.ledger_dir / "mail-stop.sqlite3").is_file():
+                    raise InputError("No saved cases here.")
+                changed = ctx.ledger().correct_observation(body["id"], body["piece_id"])
+                return json_response(HTTPStatus.OK, {"correction_added": changed, "external_actions": 0})
             if path == "/api/attach-directory-route":
                 ident = body.get("id")
                 dir_id = body.get("directory_id")
@@ -818,7 +890,7 @@ def dispatch_request(
                     body.get("observed_on"),
                     body.get("reference"),
                 )
-                added = ctx.ledger().record(ident, event)
+                added = ctx.ledger().record(ident, event, review_on=body.get("review_on"))
                 return json_response(HTTPStatus.OK, {"event_added": added, "summary": ctx.ledger().get(ident)["summary"]})
             if path == "/api/execute-preview":
                 ident = body.get("id")

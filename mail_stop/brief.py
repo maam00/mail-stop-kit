@@ -69,6 +69,7 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
     junk_opt_outs = []
     tracked = []
     known = {entry["request"]["id"]: entry for entry in (ledger_entries or [])}
+    excluded = {piece["id"] for entry in known.values() for piece in entry.get("excluded_observations", [])}
     audit = audit_recurrence(ledger_entries or [], plan_value=plan_value, today=today)
     late = {item["id"] for item in audit["repeat_offenders"]}
     steps = {k: next_step(entry, today, late_ids=late) for k, entry in known.items()}
@@ -99,6 +100,10 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
             ignored_nonmail.append(item_base)
             continue
 
+        if request and piece["id"] in excluded:
+            awaiting_review.append({**item_base, "route": "review", "missing_review_fields": [],
+                                    "reason": "This ad was excluded. Check the staged label before saving."})
+            continue
         if request and request["id"] in known:
             entry = known[request["id"]]
             tracked.append({**item_base, "draft_id": request["id"], "state": entry["summary"]["state"],
@@ -158,7 +163,7 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
                     "kind": step["kind"],
                     "next": step["next"],
                     "instruction": step["instruction"],
-                    "review_on": (step["route"] or {}).get("review_on"),
+                    "review_on": step["review_on"],
                     "channel": (step["route"] or {}).get("channel"),
                     "destination": (step["route"] or {}).get("destination"),
                 })

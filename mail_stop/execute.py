@@ -26,6 +26,7 @@ from .brief import render_reminders_applescript
 from .imap_pull import read_secret_file
 from .ledger import Ledger, validate_event
 from .policy import InputError, require_dispatch_evidence
+from .workspace import ensure_active
 from .routes import latest as latest_route, ready as route_ready
 
 SMTP_PRESETS = {
@@ -99,6 +100,7 @@ def parse_address_parts(full_address: str) -> dict:
 
 def _require_executable_route(ledger: Ledger, draft_id: str, expected_channel: str, *, today: date | None = None) -> tuple[dict, dict]:
     entry = ledger.get(draft_id)
+    ensure_active(entry)
     state = entry["summary"]["state"]
     if state in LOCKED_STATES:
         raise InputError(f"Case is already in state '{state}'. Reconcile or inspect it instead of resending.")

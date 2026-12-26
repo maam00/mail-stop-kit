@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from datetime import date, timedelta
 from importlib.resources import files
 from urllib.parse import urlsplit
@@ -44,26 +45,57 @@ def directory():
     return json.loads(files("mail_stop").joinpath("route_directory.json").read_text(encoding="utf-8"))
 
 
+def _search_words(value):
+    # Search only. Keep AT&T together like ATT, and keep short names such as
+    # RH and REI from matching arbitrary fragments inside unrelated words.
+    return normalize(unicodedata.normalize("NFKC", value).replace("&", "")).split()
+
+
+def _search_rank(item, label, words):
+    sender = normalize(item["sender_exact"])
+    if label == sender:
+        return 0
+    if label == normalize(item["directory_id"]):
+        return 1
+    if "".join(words) == sender.replace(" ", ""):
+        return 2
+
+    def matches(fields):
+        terms = _search_words(" ".join(item[field] for field in fields))
+        return all(word in terms or (len(word) >= 4 and any(t.startswith(word) for t in terms))
+                   for word in words)
+
+    if matches(("sender_exact", "directory_id")):
+        return 3
+    # Avoid matching one- or two-letter queries on ordinary prepositions.
+    if any(len(w) > 2 for w in words) and matches(
+            ("sender_exact", "directory_id", "provider_scope", "destination", "eligibility")):
+        return 4
+    return None
+
+
 def search(query="", *, channel=None):
     """Search public research suggestions by sender, scope, ID or channel.
 
     Search results remain unverified public research and are never auto-attached.
     """
-    if channel is not None and channel not in CHANNELS:
+    if channel is not None and (not isinstance(channel, str) or channel not in CHANNELS):
         raise InputError("Unsupported route channel filter.")
-    tokens = normalize(query).split() if query else []
+    if not isinstance(query, str):
+        raise InputError("Use text to search the route directory.")
+    label, words = normalize(query), _search_words(query)
     data = directory()
-    matches = []
+    ranked = []
     for item in data["routes"]:
         if channel and item["channel"] != channel:
             continue
-        if tokens:
-            haystack = normalize(" ".join(
-                str(item.get(field, "")) for field in ("directory_id", "sender_exact", "provider_scope", "destination", "eligibility")
-            ))
-            if not all(token in haystack for token in tokens):
-                continue
-        matches.append(item)
+        if not query.strip():
+            ranked.append((0, item))
+        elif words:
+            rank = _search_rank(item, label, words)
+            if rank is not None:
+                ranked.append((rank, item))
+    matches = [item for _, item in sorted(ranked, key=lambda pair: pair[0])]
     return {"checked_on": data["checked_on"], "note": data["note"], "count": len(matches), "routes": matches}
 
 
@@ -134,6 +166,8 @@ def submission_route(entry):
     for event in entry.get("events", []):
         if event["kind"] != "submitted":
             continue
+        if event.get("receipt_route"):
+            return event["receipt_route"]
         if "route_revision" in event:
             revision = event["route_revision"]
             return routes[revision - 1] if 0 < revision <= len(routes) else None
@@ -210,6 +244,10 @@ def next_step(entry, today=None, *, late_ids=None):
     request = entry["request"]
     base = {"id": request["id"], "sender": request["sender"], "kind": request["kind"], "case_state": state,
             "route": route, "automatic_action": False}
+    review_on = next((event["review_on"] for event in entry["events"]
+                      if event["kind"] == "submitted" and event.get("review_on")), None)
+    base["review_on"] = review_on or (route or {}).get("review_on")
+
     def result(action, instruction):
         return {**base, "next": action, "instruction": instruction}
     if state == "closed_by_user":
@@ -222,13 +260,17 @@ def next_step(entry, today=None, *, late_ids=None):
         used_route = submission_route(entry)
         if used_route and used_route["confirmation_required"] and state != "provider_reported_change" and not any(e["kind"] == "confirmation_completed" for e in entry["events"]):
             return result("confirmation_needed", "Check the actual provider receipt for its verification step. Approval to submit does not prove that confirmation was completed.")
-        if route and route["review_on"] and day(route["review_on"]) <= today:
+        if base["review_on"] and day(base["review_on"]) <= today:
             return result("review_due", "Your chosen review date has arrived. Inspect actual receipts and later observations; this is not a provider failure deadline or resend instruction.")
         from .audit import has_late_ledger_ad
         late = (request["id"] in late_ids if late_ids is not None else has_late_ledger_ad(entry, today))
+        if late and not processing_days(used_route):
+            return result("review_new_observation", "The default reminder elapsed. Check the receipt for actual sender timing before deciding whether the ad is late.")
         if late:
             return result("review_new_observation", "A matching physical ad was recorded past the review window. Check the label and receipt in audit. Do not automatically resend.")
         return result("waiting", "Keep the existing receipt and review any provider instructions or later mail. Acceptance does not establish correction.")
+    if entry.get("excluded_observations") and not entry["observations"]:
+        return result("no_active_ads", "All saved ads were excluded. The draft is archived. Do not act on it.")
     if request["kind"] in {"household_kit", "delivery_correction"}:
         return result("ready_for_review", "Review the complete local draft and its confirmed destination. A test result is not a real send. No automatic contact.")
     if not ready(route, today):

@@ -100,14 +100,17 @@ def _row(ident, day, source, reason):
             "counted": reason in {"within_window", "past_window"}, "late": reason == "past_window"}
 
 
-def _observations(entry, staged, household, submitted, today, days, conflicts):
+def _observations(entry, staged, household, submitted, today, days, conflicts, corrected):
     """One vote per stable local ID, even when ledger and staging both contain it."""
     req = entry["request"]
     by_id = defaultdict(list)
-    for source, pieces in (("ledger_piece", entry.get("observations", [])), ("staged_mail", staged)):
+    for source, pieces in (("ledger_piece", entry.get("observations", [])),
+                           ("ledger_piece", entry.get("excluded_observations", [])), ("staged_mail", staged)):
         for piece in pieces:
             seen = _parse_iso_day(piece.get("received_on"))
-            if not seen:
+            if piece["id"] in corrected:
+                reason = "corrected"
+            elif not seen:
                 reason = "missing_date"
             elif seen <= submitted:
                 reason = "on_or_before_submission"
@@ -163,13 +166,19 @@ def _ambiguous_ids(entries, staged_rows):
     return {ident for ident, values in targets.items() if len(values) > 1}
 
 
+def _corrected_ids(entries):
+    """A replay in staging must not restore a corrected ID, even under a new sender."""
+    return {piece["id"] for entry in entries for piece in entry.get("excluded_observations", [])}
+
+
 def has_late_ledger_ad(entry, today):
     """Apply the same evidence rule to the single-case agenda, without a staged batch."""
     submitted = _submission_date(entry)
     if entry["request"]["kind"] not in ROLES or not submitted or submitted >= today:
         return False
     days = processing_days(submission_route(entry)) or DEFAULT_PROCESSING_WINDOW_DAYS
-    return any(row["late"] for row in _observations(entry, [], None, submitted, today, days, set()))
+    rows = _observations(entry, [], None, submitted, today, days, set(), _corrected_ids([entry]))
+    return any(row["late"] for row in rows)
 
 
 def audit_recurrence(
@@ -185,13 +194,15 @@ def audit_recurrence(
         raise InputError("The audit window must be a positive whole number of days.")
     staged_rows = (plan_value or {}).get("pieces", [])
     conflicts = _ambiguous_ids(ledger_entries, staged_rows)
+    corrected = _corrected_ids(ledger_entries)
     staged = defaultdict(list)
     advertising, former = Counter(), Counter()
     for row in staged_rows:
         piece = row["piece"]
         staged[normalize(piece["sender"])].append(piece)
         seen = _parse_iso_day(piece.get("received_on"))
-        if (piece["id"] not in conflicts and row.get("request") and observation_type(piece) == "physical"
+        if (piece["id"] not in conflicts and piece["id"] not in corrected
+                and row.get("request") and observation_type(piece) == "physical"
                 and seen and seen <= today):
             advertising[piece["sender"]] += 1
             if row["decision"]["recipient_role"] == "former_resident":
@@ -216,7 +227,7 @@ def audit_recurrence(
         days = window_days or route_days or DEFAULT_PROCESSING_WINDOW_DAYS
         source = "override" if window_days else ("route" if route_days else "fallback")
         evidence = _observations(entry, staged[normalize(req["sender"])], (plan_value or {}).get("household"),
-                                 submitted, today, days, conflicts)
+                                 submitted, today, days, conflicts, corrected)
         matches = [r for r in evidence if r["counted"]]
         item.update(
             submitted_on=submitted.isoformat(), days_since_submission=(today - submitted).days,

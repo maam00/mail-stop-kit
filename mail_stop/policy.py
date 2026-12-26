@@ -19,11 +19,20 @@ ENDORSEMENTS = {"Return Service Requested", "Address Service Requested", "Change
 REVIEW_FIELDS = {"sender", "recipient", "address", "kind", "mail_class", "endorsements", "evidence"}
 PROTECTED_CUES = re.compile(
     r"\b(?:open enrollment|benefits? (?:enrollment|notice)|explanation of benefits|eob|medical records?|"
-    r"medicare summary notice|health insurance cards?|test results?|health information|"
-    r"payment due|amount due|balance due|past due|minimum payment|account balance|check enclosed|"
+    r"medicare summary notice|health insurance cards?|(?:health|medical) information|"
+    r"(?:medical|test|lab|laboratory|diagnostic|pathology|screening) (?:results?|reports?)|"
+    r"results? (?:of|from) (?:your )?(?:medical|lab|laboratory|diagnostic|test|screening)|"
+    r"(?:debit|atm|replacement|renewal) cards?|cards? (?:enclosed|inside|activation)|"
+    r"(?:new|replacement|renewed) (?:credit |bank )?cards?|activate your (?:new )?(?:credit )?card|"
+    r"(?:payment|amount|balance) (?:is |now )?due|payment reminder|past due|over ?due|(?:late|missed) payments?|"
+    r"minimum payment|account balance|check enclosed|"
+    r"disconnect(?:ed|ions?|ing)?|shut ?off|(?:service|utility) (?:suspension|termination|interruption)|"
+    r"(?:suspension|termination|interruption) of (?:your )?service|"
+    r"service (?:will be |is )?(?:suspended|terminated|interrupted)|"
     r"(?:account|billing|bank|service|mortgage|monthly|annual|medical|hospital) statements?|invoices?|"
     r"(?:utility|service|medical|hospital|renewal) bills?|bill enclosed|^bill$|"
-    r"jury (?:summons|duty|service)|renewal notice|tax (?:notice|documents?|forms?|returns?)|w 2|1099|"
+    r"jury (?:summons|duty|service)|renewal notice|"
+    r"tax (?:related )?(?:info(?:rmation)?|notices?|documents?|forms?|returns?|statements?)|w ?2|1099|"
     r"(?:court|legal|eviction|foreclosure|collections?|delinquency) notice|summons|debt collect(?:or|ion)|"
     r"court hearing|notice of (?:hearing|garnishment|eviction|foreclosure|termination)|"
     r"internal revenue service|social security administration|social security number|irs|ssa|dmv|"
@@ -195,7 +204,10 @@ def decide(piece, household):
     if not {"recipient", "address"} <= reviewed or not piece["address"]:
         return {**result, "reason": "A person must check the recipient and full delivery address, including the unit."}
     if address_key(piece["address"]) != address_key(household["address"]):
-        return {**result, "reason": "The observed address does not match the confirmed household address; do not guess a unit or old address."}
+        return {**result, "reason": (
+            "Recheck the printed address and unit against your entry and household. "
+            "Correct any transcription error. If the piece really belongs at another address or unit, "
+            "give it back to the carrier unopened and unmarked.")}
     if piece["forwarded"]:
         return {**result, "reason": "Forwarded mail needs review of the original and forwarding addresses before making record-correction claims."}
     if role != "current_resident" and OCCUPANT_CUE.search(normalize(piece["evidence"])):

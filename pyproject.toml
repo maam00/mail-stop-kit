@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mail-stop-kit"
-version = "0.4.0rc1"
+version = "0.4.0rc2"
 description = "Review US paper mail locally and check repeat advertising against saved requests with Codex, Claude Code or Python."
 readme = "README.md"
 requires-python = ">=3.11"

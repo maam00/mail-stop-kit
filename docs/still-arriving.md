@@ -4,6 +4,8 @@
 
 If the name is unfamiliar, ask your household before concluding anyone moved. Never open, discard, forward or change the address of someone else’s mail. Do not use their identity to opt out of credit offers. If you are unsure, ask the carrier or local Post Office.
 
+Want help with this label? From the repository folder with Python 3.11+, run `python3 -m mail_stop check`. It asks about the outside only. You can leave names, addresses and codes out. For a known advertiser, try `python3 -m mail_stop lookup "AT&T"` with the printed company name. Both commands work offline without setup.
+
 ## Work out which problem remains
 
 | Observation | Useful next step |
@@ -21,7 +23,7 @@ Procedure sources checked October 20, 2026: [USPS misdelivery and Marketing Mail
 
 ## A second delivery
 
-Record the date and whether this was a physical ad from the same sender for the same recipient and unit. A bank statement or a duplicate scan does not count. Compare it with the original receipt and any waiting period. [Try this comparison with fictional mail](demo.md).
+Record the date and whether this was a physical ad from the same sender for the same recipient and unit. A bank statement or a duplicate scan does not count. Compare it with the original receipt and any waiting period. [Keep a private record](assistant-start.md) or [try the comparison with fictional mail](demo.md).
 
 ## Use the pieces already in this kit
 

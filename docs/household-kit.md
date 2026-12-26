@@ -1,6 +1,6 @@
 # Two paper notes for the current household
 
-This extracts the predecessor's existing `mail_kit` path: an ordinary letter is addressed to the current household so the household can use the printed material. It is separate from a complaint letter addressed to a local delivery office.
+Print the two notes at home or prepare an ordinary letter addressed to a current household member. This is separate from a complaint addressed to a local delivery office.
 
 The PDF has two cutouts on one US Letter sheet:
 
@@ -11,15 +11,17 @@ No names or aliases are inferred. An unknown recipient must be clarified first. 
 
 ## Prepare locally
 
-Install the optional PDF extra (`pip install ".[lob]"`) even if you plan to print locally and never use Lob.
+From the repository folder, use an activated Python 3.11+ virtual environment. PDF generation needs `python3 -m pip install ".[lob]"`. Printing at home requires no Lob account, key or provider request.
+
+Use your [private workspace](assistant-start.md) as `PRIVATE_FOLDER` and its `household.json` as `PRIVATE_HOUSEHOLD.json`. Keep names and paths out of shared shell history.
 
 ```sh
-mail-stop household-kit --household PRIVATE_HOUSEHOLD.json --recipient "CONFIRMED CURRENT RESIDENT" --data PRIVATE_FOLDER
+python3 -m mail_stop household-kit --household PRIVATE_HOUSEHOLD.json --recipient "CONFIRMED CURRENT RESIDENT" --data PRIVATE_FOLDER
 ```
 
 `--updated-on YYYY-MM-DD` sets the printed date; otherwise it uses today. The selected recipient must be a confirmed current resident. The draft ID is stable per household address, so changing the roster/date does not silently generate another paid attempt. A conflicting revised kit requires review; the existing immutable draft is not overwritten.
 
-Use the returned kit ID with `lob-prepare` and a private addresses JSON. Both the return and delivery address must match the confirmed household, and the addressee must be the selected current resident. This fictional shape shows the distinction from a postmaster letter:
+Use the returned `draft_id` as `KIT_ID` below. Save a private addresses JSON outside Git. Both the return and delivery address must match the confirmed household, and the addressee must be the selected current resident. Here is a fictional example. Confirm your own details before setting `destination_verified`.
 
 ```json
 {
@@ -30,10 +32,12 @@ Use the returned kit ID with `lob-prepare` and a private addresses JSON. Both th
 ```
 
 ```sh
-mail-stop lob-prepare KIT_ID --addresses PRIVATE_HOUSEHOLD_ADDRESSES.json --data PRIVATE_FOLDER
+python3 -m mail_stop lob-prepare KIT_ID --addresses PRIVATE_HOUSEHOLD_ADDRESSES.json --data PRIVATE_FOLDER
 ```
 
-Open the private PDF. Print it locally, or follow the explicit approval/test/live sequence in [mailing.md](mailing.md). One approval covers one PDF in one ordinary letter envelope. Lob adds its billable address sheet; the two notes are ordinary letter paper, not cardstock, postcards or separately posted items. Certified service is disabled for this kit. No signatures are generated.
+Open the path in `content_pdf`. **To print at home, print that PDF and stop here.** The local preparation command contacts nobody.
+
+Optional mailing requires the separate approval, test and live steps in [mailing.md](mailing.md). One approval covers one PDF in one ordinary letter envelope. Lob adds its billable address sheet. The two notes print on ordinary letter paper. Certified service is disabled for this kit. No signatures are generated.
 
 Keep real PDFs and inputs outside this repository. Provider acceptance does not prove the kit arrived; a test receipt never counts as a household delivery.
 
