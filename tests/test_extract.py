@@ -5,6 +5,7 @@ from pathlib import Path
 
 from mail_stop.extract import extract_workspace
 from mail_stop.ingest import ingest_path, init_workspace
+from mail_stop.policy import InputError
 from test_ingest import FAKE_JPEG, FAKE_JPEG_2, make_informed_delivery_eml
 
 
@@ -26,6 +27,19 @@ class ExtractTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_never_extracts_changed_or_external_image(self):
+        path = self.ws / "sources.json"
+        sources = json.loads(path.read_text())
+        image = next(iter(sources["items"].values()))
+        original = image["image_file"]
+        for filename in ("../household.json", original):
+            image["image_file"] = filename
+            path.write_text(json.dumps(sources))
+            if filename == original:
+                (self.ws / "images" / filename).write_bytes(b"replacement content")
+            with self.assertRaises(InputError):
+                extract_workspace(self.ws, provider="ollama", transport=lambda *args: self.fail("image sent"))
+
     def test_extract_populates_candidates_never_marks_reviewed_and_protects_human_edits(self):
         # Mark piece #2 as already human-reviewed; extractor MUST NOT touch it.
         mail_path = self.ws / "mail.json"
@@ -39,6 +53,8 @@ class ExtractTests(unittest.TestCase):
             "recipient": "Taylor Former",
             "address": "100 Example Lane Unit 4\nExampletown, FL 00000",
             "kind": "advertisement",
+            "observation_type": "physical",
+            "reviewed_fields": ["address", "sender", "recipient", "kind"],
             "mail_class": "marketing",
             "current_resident": False,
             "prescreen_notice": False,
@@ -65,6 +81,7 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(updated[0]["recipient"], "Taylor Former")
         # CRITICAL INVARIANT: model extraction NEVER sets reviewed_fields.
         self.assertEqual(updated[0]["reviewed_fields"], [])
+        self.assertEqual(updated[0]["observation_type"], "preview")
         self.assertEqual(updated[1]["sender"], "Human Confirmed Sender")
         self.assertEqual(updated[1]["reviewed_fields"], ["sender"])
 
@@ -94,6 +111,17 @@ class ExtractTests(unittest.TestCase):
         res = extract_workspace(self.ws, provider="ollama", transport=fake_ollama)
         self.assertEqual(res["extracted_count"], 2)
         self.assertEqual(res["model"], "llama3.2-vision")
+
+    def test_malformed_model_boolean_cannot_invent_an_occupant(self):
+        mail = self.ws / "mail.json"
+        before = mail.read_bytes()
+
+        def fake_post(url, headers, payload):
+            return {"message": {"content": json.dumps({"current_resident": "false"})}}
+
+        with self.assertRaises(InputError):
+            extract_workspace(self.ws, provider="ollama", transport=fake_post)
+        self.assertEqual(mail.read_bytes(), before)
 
 
 if __name__ == "__main__":

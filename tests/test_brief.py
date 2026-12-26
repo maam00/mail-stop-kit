@@ -57,7 +57,9 @@ class BriefTests(unittest.TestCase):
 
         brief = build_brief(plan_val, ledger_entries=ledger.list(), today=date(2026, 10, 19))
         self.assertEqual(brief["counts"]["needs_attention"], 1)
-        self.assertEqual(brief["counts"]["junk_opt_outs"], 1)
+        self.assertEqual(brief["counts"]["junk_opt_outs"], 0)
+        self.assertEqual(brief["counts"]["tracked"], 1)
+        self.assertEqual(brief["tracked"][0]["state"], "submission_recorded")
         self.assertEqual(brief["counts"]["return_to_sender"], 1)
         self.assertEqual(brief["counts"]["awaiting_review"], 1)
         self.assertEqual(brief["counts"]["ledger_followups"], 1)
@@ -68,7 +70,7 @@ class BriefTests(unittest.TestCase):
         self.assertIn("inspect the physical piece", attn["date_note"])
 
         # Valpak matched as unverified directory suggestion.
-        junk = brief["junk_opt_outs"][0]
+        junk = build_brief(plan_val)["junk_opt_outs"][0]
         self.assertEqual(junk["suggested_directory_routes"][0]["directory_id"], "valpak")
         self.assertEqual(junk["suggested_directory_routes"][0]["verification"], "researched")
 

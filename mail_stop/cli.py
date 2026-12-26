@@ -11,6 +11,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from . import __version__
+from .workspace import ledger_dir as _resolve_ledger_dir, prepare, handoff, render_handoff
 from .ledger import EVENTS, SOURCES, Ledger, validate_event
 from .policy import InputError, household_kit, office_draft, plan
 
@@ -50,13 +51,10 @@ def _resolve_workspace_inputs(args):
     return hh_path, mail_path
 
 
-def _resolve_ledger_dir(data_arg):
-    path = Path(data_arg).expanduser().absolute()
-    if (path / "mail-stop.sqlite3").exists():
-        return path
-    if (path / "ledger" / "mail-stop.sqlite3").exists() or (path / "household.json").exists():
-        return path / "ledger"
-    return path
+def _load_plan(household_path, mail_path):
+    from .ingest import staged_mail
+    path = Path(mail_path).expanduser()
+    return plan(load(household_path), staged_mail(path.parent, load(path)))
 
 
 def _prompt_init():
@@ -73,12 +71,26 @@ def _prompt_init():
 
 def parser():
     root = argparse.ArgumentParser(
-        description="Local-first autonomous US physical mail agent: pull Informed Delivery, extract via BYOK Vision, triage Morning Briefs, execute opt-outs, audit repeat offenders, review UI, and MCP server."
+        description="Review US physical mail, preserve case history and check for repeats. Try demo with fictional mail first."
     )
     root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="command", required=True)
 
-    init_cmd = commands.add_parser("init", help="Initialize a private local workspace (household.json, staging folder, and ledger).")
+    demo = commands.add_parser("demo", help="Replay 65 days of fictional mail offline. No setup or accounts.")
+    demo.add_argument("--stage", choices=("start", "resume", "all"), default="all")
+    demo.add_argument("--data", help="Dedicated folder for the synthetic handoff. Required with start or resume.")
+    demo.add_argument("--without-late", action="store_true", help="Remove the only late ad to test the result.")
+    demo.add_argument("--json", action="store_true")
+
+    for action in ("review", "status"):
+        cmd = commands.add_parser(action, help="Review the staged batch." if action == "review" else "Resume saved cases without opening images.")
+        cmd.add_argument("--data", required=True, help="Initialized private workspace.")
+        cmd.add_argument("--json", action="store_true", help="Emit case IDs and decisions, omitting household text.")
+        cmd.add_argument("--on", help="Evaluate follow-ups on YYYY-MM-DD.")
+        if action == "review":
+            cmd.add_argument("--save", action="store_true", help="Store eligible reviewed drafts and observations locally.")
+
+    init_cmd = commands.add_parser("init", aliases=["setup"], help="Initialize a private local workspace (household.json, staging folder, and ledger).")
     init_cmd.add_argument("--data", required=True, help="Dedicated private workspace directory outside any Git repo.")
     init_cmd.add_argument("--address", help="Full household street address (include unit/apt and ZIP).")
     init_cmd.add_argument("--resident", action="append", default=[], help="Confirmed current resident name (repeatable).")
@@ -103,7 +115,8 @@ def parser():
 
     extract_cmd = commands.add_parser("extract", help="Extract sender/recipient/cues from staged envelope images using BYOK Vision LLM (Gemini, OpenAI, Anthropic, or local Ollama).")
     extract_cmd.add_argument("--data", required=True, help="Private workspace directory.")
-    extract_cmd.add_argument("--provider", choices=("gemini", "openai", "anthropic", "ollama"), default="gemini")
+    extract_cmd.add_argument("--provider", choices=("gemini", "openai", "anthropic", "ollama"), required=True,
+                             help="Required. Cloud providers receive selected images. Use a trusted local endpoint for Ollama.")
     extract_cmd.add_argument("--model", help="Optional model override for the selected provider.")
     extract_cmd.add_argument("--api-key-file", help="Owner-only (chmod 600) API key file; otherwise reads provider env var.")
     extract_cmd.add_argument("--ollama-url", default="http://127.0.0.1:11434", help="Local Ollama endpoint (default: http://127.0.0.1:11434).")
@@ -123,17 +136,17 @@ def parser():
     exec_form_cmd = commands.add_parser("execute-form", help="Preview a verified web opt-out form fill plan (default) or launch an interactive visible Playwright browser.")
     exec_form_cmd.add_argument("id", help="Draft ID from the local ledger.")
     exec_form_cmd.add_argument("--data", required=True, help="Private workspace or ledger directory.")
-    exec_form_cmd.add_argument("--contact-name", default="", help="Name to pre-fill on the form (defaults to draft recipient).")
+    exec_form_cmd.add_argument("--contact-name", default="", help="Name to pre-fill on the form (only defaults to the recipient for your own mail).")
     exec_form_cmd.add_argument("--contact-email", default="", help="Contact email for providers that require one.")
     exec_form_cmd.add_argument("--contact-phone", default="", help="Optional contact phone for providers that require one.")
     exec_form_cmd.add_argument("--launch", action="store_true", help="Launch visible Chromium via optional Playwright extra (never bypasses CAPTCHAs).")
-    exec_form_cmd.add_argument("--record-submitted", action="store_true", help="Record submitted in ledger after you finish the browser session.")
+    exec_form_cmd.add_argument("--record-submitted", action="store_true", help="Ask for SUBMITTED after the browser session. Enter it only after a confirmed submission.")
 
-    audit_cmd = commands.add_parser("audit", help="Audit submitted opt-outs against later observed mail to detect repeat offenders and plan escalations.")
+    audit_cmd = commands.add_parser("audit", aliases=["followup"], help="Check for reviewed physical ads arriving after the original request window.")
     audit_cmd.add_argument("--data", required=True, help="Private workspace or ledger directory.")
     audit_cmd.add_argument("--household", help="Optional explicit household.json path.")
     audit_cmd.add_argument("--mail", help="Optional explicit mail.json path.")
-    audit_cmd.add_argument("--window-days", type=int, default=45, help="Print-cycle grace period in days before flagging repeat offenders (default: 45).")
+    audit_cmd.add_argument("--window-days", type=int, help="Explicit review window. Default uses sender guidance, then 45 days.")
     audit_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
     audit_cmd.add_argument("--on", help="Audit as of YYYY-MM-DD; defaults to today.")
 
@@ -147,7 +160,7 @@ def parser():
     run_cmd.add_argument("--vision-model", help="Optional model override for --vision.")
     run_cmd.add_argument("--vision-key-file", help="Optional chmod-600 API key file for --vision.")
     run_cmd.add_argument("--apply-reminders", action="store_true", help="On macOS, add needs-attention items directly to Apple Reminders.")
-    run_cmd.add_argument("--ui", action="store_true", help="Launch the 1-tap local Approval UI after running the pipeline.")
+    run_cmd.add_argument("--ui", action="store_true", help="Launch the local Approval UI after running the pipeline.")
     run_cmd.add_argument("--port", type=int, default=8765, help="Port when --ui is enabled.")
 
     brief_cmd = commands.add_parser("brief", help="Generate a daily Physical Mail Brief, calendar (.ics), or Apple Reminders script.")
@@ -160,7 +173,7 @@ def parser():
     brief_cmd.add_argument("--on", help="Review as of YYYY-MM-DD; defaults to today.")
     brief_cmd.add_argument("--out", help="Write brief output to a private local file (mode 0600) instead of stdout.")
 
-    ui_cmd = commands.add_parser("ui", help="Start the local-only (127.0.0.1) 1-tap Approval & Review UI.")
+    ui_cmd = commands.add_parser("ui", help="Start the local-only (127.0.0.1) Approval & Review UI.")
     ui_cmd.add_argument("--data", required=True, help="Private workspace directory.")
     ui_cmd.add_argument("--household", help="Optional explicit household.json path.")
     ui_cmd.add_argument("--mail", help="Optional explicit mail.json path.")
@@ -174,9 +187,10 @@ def parser():
                             ("prepare", "Save eligible drafts and observations to a private ledger."),
                             ("office-draft", "Prepare a letter for a verified local delivery office.")):
         p = commands.add_parser(name, help=help_text)
-        p.add_argument("--household", required=True, help="JSON file with user-confirmed household names and address.")
-        p.add_argument("--mail", required=True, help="JSON array of selected observations; see docs/input.md.")
+        p.add_argument("--household", required=name == "office-draft", help="JSON file with user-confirmed household names and address.")
+        p.add_argument("--mail", required=name == "office-draft", help="JSON array of selected observations; see docs/input.md.")
         if name == "plan":
+            p.add_argument("--data", help="Use household.json and mail.json from this workspace.")
             p.add_argument("--json", action="store_true", help="Print the full plan, including private draft text, as JSON.")
         else:
             p.add_argument("--data", required=True, help="Dedicated private ledger directory, preferably outside the checkout.")
@@ -249,13 +263,42 @@ def main(argv=None):
                 pass
     args = parser().parse_args(argv)
     try:
-        if args.command == "init":
+        if args.command == "demo":
+            from .demo import run_demo, render_demo
+            try:
+                result = run_demo(data=Path(args.data).expanduser() if args.data else None,
+                                  stage=args.stage, without_late=args.without_late)
+            except ValueError as exc:
+                raise InputError(str(exc)) from exc
+            if args.json:
+                output(result)
+            else:
+                resume = None
+                if args.stage == "start" and args.data.isprintable():
+                    import shlex
+                    path = shlex.quote(args.data) if os.name != "nt" else "'" + args.data.replace("'", "''") + "'"
+                    resume = f"python3 -m mail_stop demo --stage resume --data {path}"
+                print(render_demo(result, resume_command=resume))
+        elif args.command in ("review", "status"):
+            from .routes import day
+            batch = _load_plan(*_resolve_workspace_inputs(args)) if args.command == "review" else None
+            report = handoff(args.data, plan_value=batch, save=getattr(args, "save", False),
+                             today=day(args.on) if args.on else None)
+            if args.json:
+                output(report)
+            else:
+                print(render_handoff(report))
+        elif args.command in ("init", "setup"):
             from .ingest import init_workspace
             if args.address:
                 address, residents, former = args.address, args.resident, args.former_resident
             else:
                 address, residents, former = _prompt_init()
-            output(init_workspace(args.data, address=address, residents=residents, former_residents=former, force=args.force))
+            result = init_workspace(args.data, address=address, residents=residents, former_residents=former, force=args.force)
+            if args.command == "setup":
+                result = {"initialized": True, "external_actions": 0,
+                          "next": "Add selected evidence locally in mail.json or with ingest, then run review --data DIR."}
+            output(result)
         elif args.command == "pull":
             from .imap_pull import pull_informed_delivery
             output(pull_informed_delivery(
@@ -310,17 +353,17 @@ def main(argv=None):
                 record_submitted=args.record_submitted,
                 receipts_dir=ws_dir / "receipts",
             ))
-        elif args.command == "audit":
+        elif args.command in ("audit", "followup"):
             from .audit import audit_recurrence, render_audit_markdown
             from .routes import day
             ldir = _resolve_ledger_dir(args.data)
-            ledger_entries = Ledger(ldir).list() if (ldir / "mail-stop.sqlite3").exists() else []
+            ledger_entries = Ledger(ldir, read_only=True).list() if (ldir / "mail-stop.sqlite3").exists() else []
             plan_value = None
             data_path = Path(args.data).expanduser().absolute()
             hh_path = Path(args.household) if args.household else (data_path / "household.json")
             mail_path = Path(args.mail) if args.mail else (data_path / "mail.json")
             if hh_path.exists() and mail_path.exists():
-                plan_value = plan(load(hh_path), load(mail_path))
+                plan_value = _load_plan(hh_path, mail_path)
             report = audit_recurrence(
                 ledger_entries,
                 plan_value=plan_value,
@@ -359,10 +402,9 @@ def main(argv=None):
             hh_path, mail_path = ws / "household.json", ws / "mail.json"
             if not hh_path.exists():
                 raise InputError("Workspace missing household.json. Run `mail-stop init --data <folder>` first.")
-            pieces = load(mail_path) if mail_path.exists() else []
-            plan_value = plan(load(hh_path), pieces)
+            plan_value = _load_plan(hh_path, mail_path) if mail_path.exists() else plan(load(hh_path), [])
             ldir = _resolve_ledger_dir(ws)
-            ledger_entries = Ledger(ldir).list() if (ldir / "mail-stop.sqlite3").exists() else []
+            ledger_entries = Ledger(ldir, read_only=True).list() if (ldir / "mail-stop.sqlite3").exists() else []
             brief = build_brief(plan_value, ledger_entries=ledger_entries)
             audit_report = audit_recurrence(ledger_entries, plan_value=plan_value)
             summary["brief_counts"] = brief["counts"]
@@ -378,7 +420,7 @@ def main(argv=None):
                 server, _ = create_server(data_dir=ws, host="127.0.0.1", port=args.port)
                 bound_host, bound_port = server.server_address[:2]
                 url = f"http://{bound_host}:{bound_port}/"
-                print(f"Mail Stop Kit 1-Tap Approval UI running at {url} (Ctrl+C to stop)", flush=True)
+                print(f"Mail Stop Kit Approval UI running at {url} (Ctrl+C to stop)", flush=True)
                 webbrowser.open(url)
                 try:
                     server.serve_forever()
@@ -391,12 +433,12 @@ def main(argv=None):
             from .execute import apply_reminders
             from .routes import day
             hh_path, mail_path = _resolve_workspace_inputs(args)
-            plan_value = plan(load(hh_path), load(mail_path))
+            plan_value = _load_plan(hh_path, mail_path)
             ledger_entries = None
             if args.data:
                 ldir = _resolve_ledger_dir(args.data)
                 if (ldir / "mail-stop.sqlite3").exists():
-                    ledger_entries = Ledger(ldir).list()
+                    ledger_entries = Ledger(ldir, read_only=True).list()
             brief = build_brief(plan_value, ledger_entries=ledger_entries, today=day(args.on) if args.on else None)
             if args.apply_reminders:
                 output(apply_reminders(brief, list_name=args.list_name, apply=True))
@@ -442,18 +484,18 @@ def main(argv=None):
             from .mcp_server import serve_stdio
             return serve_stdio()
         elif args.command in {"plan", "prepare", "office-draft"}:
-            result = plan(load(args.household), load(args.mail))
+            result = _load_plan(*_resolve_workspace_inputs(args))
             if args.command == "plan":
                 output(result) if args.json else table(result)
             elif args.command == "prepare":
-                output({"draft_ids": Ledger(args.data).add_plan(result), "status": "draft", "submitted": False})
+                output(prepare(Ledger(_resolve_ledger_dir(args.data)), result))
             else:
                 request, observations = office_draft(result, args.piece_id, args.office_address)
-                ident = Ledger(args.data).add(request, observations)
+                ident = Ledger(_resolve_ledger_dir(args.data)).add(request, observations)
                 output({"draft_id": ident, "status": "draft", "submitted": False})
         elif args.command == "household-kit":
             request = household_kit(load(args.household), args.recipient, args.updated_on)
-            ident = Ledger(args.data).add(request, [])
+            ident = Ledger(_resolve_ledger_dir(args.data)).add(request, [])
             output({"draft_id": ident, "kind": "household_kit", "status": "draft", "submitted": False})
         elif args.command == "routes":
             from .routes import directory, search as search_routes, template
@@ -466,7 +508,7 @@ def main(argv=None):
         elif args.command == "playbooks":
             output(json.loads(files("mail_stop").joinpath("playbooks.json").read_text(encoding="utf-8")))
         else:
-            ledger = Ledger(args.data)
+            ledger = Ledger(_resolve_ledger_dir(args.data))
             if args.command == "attach-route":
                 from .routes import attach, next_step
                 changed = attach(ledger, args.id, load(args.route))
@@ -511,7 +553,7 @@ def main(argv=None):
                 added = ledger.record(args.id, event)
                 output({"event_added": added, "summary": ledger.get(args.id)["summary"]})
         return 0
-    except (InputError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
+    except (EOFError, InputError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
         # Do not echo bad JSON, source observations, or SQL with household data.
         message = str(exc) if isinstance(exc, InputError) else "Unable to read input or private ledger. Check paths, JSON syntax, and permissions."
         print(f"mail-stop: {message}", file=sys.stderr)

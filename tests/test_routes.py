@@ -52,7 +52,7 @@ class RouteTests(unittest.TestCase):
                       dict(self.route, provider_scope="Consumer credit account changes")):
             with self.assertRaises(InputError):
                 attach(self.ledger, self.ident, value, self.today)
-        consumer = self.ledger.add_plan(plan(HOUSEHOLD, [piece(sender="L.L.Bean")]))[0]
+        consumer = self.ledger.add_plan(plan(HOUSEHOLD, [piece(id="bean-ad", sender="L.L.Bean")]))[0]
         with self.assertRaises(InputError):
             attach(self.ledger, consumer, template("llbean-business"), self.today)
 
@@ -105,12 +105,16 @@ class RouteTests(unittest.TestCase):
         self.record("uncertain", "local_note")
         self.assertEqual(self.next()["next"], "reconcile")
 
-    def test_later_mail_observation_is_review_not_a_new_send(self):
+    def test_only_late_physical_ads_prompt_review_never_a_new_send(self):
         attach(self.ledger, self.ident, self.verified(), self.today)
-        self.record("submitted")
+        self.record("submitted", observed_on="2026-09-02")
         with patch("mail_stop.ledger.now", return_value="2026-10-17T12:00:00+00:00"):
             self.record("change_reported", "provider_message")
         self.record("mail_observed", "selected_digest", observed_on="2026-10-18")
+        self.assertEqual(self.next()["next"], "waiting")
+        self.ledger.add_plan(plan(HOUSEHOLD, [
+            piece(id="late", sender="Valpak", received_on="2026-10-18", observation_type="physical"),
+        ]))
         self.assertEqual(self.next()["next"], "review_new_observation")
         self.assertFalse(self.next()["automatic_action"])
         self.record("closed")
@@ -127,7 +131,7 @@ class RouteTests(unittest.TestCase):
                 attach(self.ledger, self.ident, dict(self.route, **changes), self.today)
 
     def test_known_physical_enclosure_is_not_silently_removed(self):
-        ident = self.ledger.add_plan(plan(HOUSEHOLD, [piece(sender="L.L.Bean")]))[0]
+        ident = self.ledger.add_plan(plan(HOUSEHOLD, [piece(id="bean-ad", sender="L.L.Bean")]))[0]
         route = template("llbean-consumer-postal")
         self.assertTrue(route["requires_physical_enclosure"])
         with self.assertRaises(InputError):

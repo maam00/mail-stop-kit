@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .policy import InputError, text
+from .policy import InputError, normalize, observation_type, text
 
 EVENTS = {"submitted", "uncertain", "acknowledged", "change_reported", "mail_observed", "test_submitted", "closed", "confirmation_completed"}
 SOURCES = {"user_report", "provider_message", "selected_envelope", "selected_digest", "local_note"}
@@ -81,11 +81,14 @@ def summary(events, mailings=()):
 
 
 class Ledger:
-    def __init__(self, folder):
+    def __init__(self, folder, *, read_only=False):
+        self.read_only = read_only
         self.folder = Path(folder).expanduser().absolute()
         if self.folder.is_symlink():
             raise InputError("Use a dedicated directory, not a symlink, for private data.")
         self.path = self.folder / "mail-stop.sqlite3"
+        if read_only and not self.path.is_file():
+            raise InputError("No saved ledger here. Check the directory or run setup.")
         if self.folder.exists():
             if not self.folder.is_dir():
                 raise InputError("The data path must be a dedicated directory.")
@@ -131,6 +134,10 @@ class Ledger:
                     actual = [(r["name"], r["type"], r["notnull"], r["pk"]) for r in db.execute(f"PRAGMA table_info({table})")]
                     if actual != expected:
                         raise InputError("This is not a supported mail-stop ledger schema.")
+            if read_only:
+                if version != 3:
+                    raise InputError("Older ledger. Back up locally before opening with a write-enabled command to migrate it.")
+                return
             os.chmod(self.folder, 0o700)
             os.chmod(self.path, 0o600)
             db.executescript("""
@@ -161,7 +168,8 @@ class Ledger:
 
     @contextmanager
     def db(self):
-        db = sqlite3.connect(self.path, timeout=10)
+        db = (sqlite3.connect(self.path.as_uri() + "?mode=ro", timeout=10, uri=True)
+              if self.read_only else sqlite3.connect(self.path, timeout=10))
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
@@ -176,7 +184,13 @@ class Ledger:
         payload = canonical(request)
         row = db.execute("SELECT payload FROM requests WHERE id=?", (request["id"],)).fetchone()
         if row and row["payload"] != payload:
-            raise InputError("A request for this target already has a different draft. Review its history before changing the scope; it was not overwritten.")
+            prior = json.loads(row["payload"])
+            # A sender's casing on a later label cannot rewrite the saved draft.
+            equivalent = (request["kind"] in {"household", "occupant", "former_resident"}
+                          and normalize(prior["sender"]) == normalize(request["sender"])
+                          and dict(request, sender=prior["sender"]) == prior)
+            if not equivalent:
+                raise InputError("A request for this target already has a different draft. Review its history before changing the scope; it was not overwritten.")
         db.execute("INSERT OR IGNORE INTO requests(id,payload,created_at) VALUES(?,?,?)", (request["id"], payload, now()))
         for observation in observations:
             encoded = canonical(observation)
@@ -190,10 +204,40 @@ class Ledger:
             db.execute("BEGIN IMMEDIATE")
             return self._add(db, request, observations)
 
+    @staticmethod
+    def _conflicts(db, plan_value):
+        """Reject ambiguous changes to an already saved ad before committing a batch."""
+        staged = {row["piece"]["id"]: (i, row) for i, row in enumerate(plan_value["pieces"], 1)}
+        conflicts = set()
+        if not staged:
+            return []
+        for record in db.execute("SELECT request_id, o.payload, r.payload AS request "
+                                 "FROM observations o JOIN requests r ON o.request_id=r.id"):
+            if json.loads(record["request"])["kind"] not in {"occupant", "household", "former_resident"}:
+                continue
+            original = json.loads(record["payload"])
+            if original["id"] not in staged:
+                continue
+            number, current = staged[original["id"]]
+            piece = current["piece"]
+            if ((current["request"] or {}).get("id") != record["request_id"]
+                    or piece.get("received_on") != original.get("received_on")
+                    or observation_type(piece) != observation_type(original)):
+                conflicts.add(number)
+        return sorted(conflicts)
+
+    def conflicts(self, plan_value):
+        with self.db() as db:
+            return self._conflicts(db, plan_value)
+
     def add_plan(self, plan_value):
         ids = []
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            conflicts = self._conflicts(db, plan_value)
+            if conflicts:
+                numbers = ", ".join(f"#{i}" for i in conflicts)
+                raise InputError(f"Saved observation conflict at {numbers}. Compare the original evidence locally. No batch saved.")
             for row in plan_value["pieces"]:
                 if row["request"]:
                     ids.append(self._add(db, row["request"], [row["piece"]]))
@@ -211,8 +255,13 @@ class Ledger:
                 raise InputError("No request with that ID exists in this ledger.")
             events = self._events(db, ident)
             observations = [json.loads(item[0]) for item in db.execute("SELECT payload FROM observations WHERE request_id=? ORDER BY created_at,hash", (ident,))]
-            mailings = [dict(r) for r in db.execute(
-                "SELECT id,mode,state,claimed_at FROM lob_jobs WHERE request_id=? ORDER BY created_at", (ident,))]
+            mailings = []
+            for item in db.execute("SELECT id,mode,state,claimed_at,manifest FROM lob_jobs WHERE request_id=? ORDER BY created_at", (ident,)):
+                mailing = dict(item)
+                manifest = mailing.pop("manifest")
+                if mailing["mode"] == "live" and mailing["state"] == "accepted":
+                    mailing["route_snapshot"] = json.loads(manifest).get("route_snapshot")
+                mailings.append(mailing)
             return {"request": json.loads(row["payload"]), "created_at": row["created_at"], "events": events,
                     "observations": observations, "summary": summary(events, mailings), "lob_mailings": mailings,
                     "routes": [dict(json.loads(r["payload"]), recorded_at=r["created_at"]) for r in db.execute(
@@ -223,17 +272,25 @@ class Ledger:
             ids = [row[0] for row in db.execute("SELECT id FROM requests ORDER BY created_at,id")]
         return [self.get(ident) for ident in ids]
 
+    def claim_attempt(self, ident, evidence, reference=None, *, expected_route=None):
+        """Commit an uncertain attempt *before* an external action. Only one caller wins."""
+        event = validate_event("uncertain", "local_note", evidence, reference=reference)
+        return self._record(ident, event, claim=True, expected_route=expected_route)
+
     def record(self, ident, event):
         # Revalidate for Python callers as well as the CLI.
         event = validate_event(event.get("kind"), event.get("source"), event.get("evidence"),
                                event.get("observed_on"), event.get("reference"))
-        encoded = canonical(event)
-        digest = hashlib.sha256((ident + encoded).encode()).hexdigest()
+        return self._record(ident, event)
+
+    def _record(self, ident, event, *, claim=False, expected_route=None):
+        # The replay key deliberately excludes internally captured route metadata.
+        digest = hashlib.sha256((ident + canonical(event)).encode()).hexdigest()
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM requests WHERE id=?", (ident,)).fetchone() is None:
                 raise InputError("No request with that ID exists in this ledger.")
-            if db.execute("SELECT 1 FROM events WHERE hash=?", (digest,)).fetchone():
+            if not claim and db.execute("SELECT 1 FROM events WHERE hash=?", (digest,)).fetchone():
                 return False  # Replaying the same local evidence does not create another event.
             events = self._events(db, ident)
             prior = {item["kind"] for item in events}
@@ -241,6 +298,13 @@ class Ledger:
             real_accepted = any(m["mode"] == "live" and m["state"] == "accepted" for m in mailings)
             native_claimed = any(m["state"] in {"submitting", "uncertain", "accepted"} for m in mailings)
             state = summary(events, mailings)["state"]
+            if claim and ("uncertain" in prior or "submitted" in prior or "closed" in prior or native_claimed):
+                raise InputError("This case is closed or already has an attempt. Reconcile it instead of retrying.")
+            if expected_route is not None:
+                route = db.execute("SELECT payload FROM routes WHERE request_id=? ORDER BY sequence DESC LIMIT 1", (ident,)).fetchone()
+                expected = {k: v for k, v in expected_route.items() if k != "recorded_at"}
+                if not route or json.loads(route[0]) != expected:
+                    raise InputError("The contact route changed. Review the current route before any action.")
             if state == "closed_by_user" and event["kind"] != "mail_observed":
                 raise InputError("This request was closed by the user; it will not be silently reopened.")
             if event["kind"] in {"acknowledged", "change_reported", "confirmation_completed"} and "submitted" not in prior and not real_accepted:
@@ -253,5 +317,11 @@ class Ledger:
                 raise InputError("A potentially real submission is uncertain; reconcile it before further attempts.")
             if event["kind"] == "acknowledged" and "change_reported" in prior:
                 raise InputError("A change report already exists; preserve that outcome instead of downgrading it.")
-            db.execute("INSERT INTO events(hash,request_id,payload,created_at) VALUES(?,?,?,?)", (digest, ident, encoded, now()))
+            if event["kind"] in {"uncertain", "submitted"}:
+                # The route log is append-only. A later revision cannot silently
+                # change the processing window of a prior attempt, even on reconciliation.
+                revision = db.execute("SELECT COUNT(*) FROM routes WHERE request_id=?", (ident,)).fetchone()[0]
+                event["route_revision"] = next((e["route_revision"] for e in events
+                                                if e["kind"] == "uncertain" and "route_revision" in e), revision)
+            db.execute("INSERT INTO events(hash,request_id,payload,created_at) VALUES(?,?,?,?)", (digest, ident, canonical(event), now()))
         return True

@@ -9,6 +9,7 @@ import hashlib
 import re
 from datetime import date, datetime, timedelta, timezone
 
+from .audit import audit_recurrence
 from .policy import normalize
 from .routes import directory, next_step
 
@@ -49,7 +50,7 @@ def _suggest_routes(sender: str) -> list[dict]:
     matches = []
     for entry in directory()["routes"]:
         entry_norm = normalize(entry["sender_exact"])
-        if entry_norm == norm_sender or norm_sender in entry_norm or entry_norm in norm_sender:
+        if entry_norm == norm_sender:
             matches.append({
                 "directory_id": entry["directory_id"],
                 "sender_exact": entry["sender_exact"],
@@ -66,6 +67,11 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
     today = today or date.today()
     needs_attention = []
     junk_opt_outs = []
+    tracked = []
+    known = {entry["request"]["id"]: entry for entry in (ledger_entries or [])}
+    audit = audit_recurrence(ledger_entries or [], plan_value=plan_value, today=today)
+    late = {item["id"] for item in audit["repeat_offenders"]}
+    steps = {k: next_step(entry, today, late_ids=late) for k, entry in known.items()}
     return_to_sender = []
     awaiting_review = []
     ignored_nonmail = []
@@ -91,6 +97,12 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
 
         if route == "ignore_nonmail":
             ignored_nonmail.append(item_base)
+            continue
+
+        if request and request["id"] in known:
+            entry = known[request["id"]]
+            tracked.append({**item_base, "draft_id": request["id"], "state": entry["summary"]["state"],
+                            "next": steps[request["id"]]["next"]})
             continue
 
         if route in {"draft_household", "draft_occupant", "draft_former_resident", "self_service_prescreen"}:
@@ -138,7 +150,7 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
     followups = []
     if ledger_entries:
         for entry in ledger_entries:
-            step = next_step(entry, today)
+            step = steps[entry["request"]["id"]]
             if step["next"] in {"reconcile", "confirmation_needed", "review_due", "review_new_observation", "ready_for_review"}:
                 followups.append({
                     "id": step["id"],
@@ -159,6 +171,7 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
             "total_pieces": len(plan_value["pieces"]),
             "needs_attention": len(needs_attention),
             "junk_opt_outs": len(junk_opt_outs),
+            "tracked": len(tracked),
             "return_to_sender": len(return_to_sender),
             "awaiting_review": len(awaiting_review),
             "ignored_nonmail": len(ignored_nonmail),
@@ -166,6 +179,7 @@ def build_brief(plan_value: dict, *, ledger_entries: list[dict] | None = None, t
         },
         "needs_attention": needs_attention,
         "junk_opt_outs": junk_opt_outs,
+        "tracked": tracked,
         "return_to_sender": return_to_sender,
         "awaiting_review": awaiting_review,
         "ignored_nonmail": ignored_nonmail,
@@ -181,7 +195,7 @@ def render_markdown(brief: dict) -> str:
         "",
         (
             f"**Summary:** {c['needs_attention']} needs attention · "
-            f"{c['junk_opt_outs']} junk/opt-out ready · "
+            f"{c['junk_opt_outs']} ad preferences to review · "
             f"{c['return_to_sender']} return unopened · "
             f"{c['awaiting_review']} awaiting review · "
             f"{c['ledger_followups']} ledger follow-ups"
@@ -200,7 +214,7 @@ def render_markdown(brief: dict) -> str:
         lines.append("")
 
     if brief["junk_opt_outs"]:
-        lines.append("## Junk Mail Opt-Outs Ready")
+        lines.append("## Advertising preferences to review")
         for item in brief["junk_opt_outs"]:
             route_hint = ""
             if item["suggested_directory_routes"]:
@@ -208,6 +222,12 @@ def render_markdown(brief: dict) -> str:
                 route_hint = f" · suggested route: `{first['directory_id']}` ({first['channel']}: {first['destination']})"
             draft_label = f" · draft `{item['draft_id']}`" if item["draft_id"] else ""
             lines.append(f"- **{item['sender']}** ({item['recipient_role']} → `{item['route']}`){draft_label}{route_hint}")
+        lines.append("")
+
+    if brief.get("tracked"):
+        lines.append("## Already tracked · check existing case before taking action")
+        for item in brief["tracked"]:
+            lines.append(f"- **{item['sender']}** · {item['state']} · {item['next']} · `{item['draft_id']}`")
         lines.append("")
 
     if brief["return_to_sender"]:

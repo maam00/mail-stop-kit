@@ -1,4 +1,8 @@
+import io
+import json
 import tempfile
+from contextlib import redirect_stderr
+from unittest.mock import Mock, patch
 import unittest
 from datetime import date
 from pathlib import Path
@@ -39,7 +43,7 @@ class ExecuteTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _prepare_with_route(self, sender, route_id):
-        ident = self.ledger.add_plan(plan(HOUSEHOLD, [piece(sender=sender)]))[0]
+        ident = self.ledger.add_plan(plan(HOUSEHOLD, [piece(id=route_id, sender=sender)]))[0]
         route = dict(
             template(route_id),
             checked_on=self.today.isoformat(),
@@ -92,6 +96,62 @@ class ExecuteTests(unittest.TestCase):
                 password="synthetic-app-password", send=True, today=self.today,
                 smtp_factory=lambda h, p, s: fake,
             )
+
+    def test_stale_evidence_blocks_dispatch_before_any_credential_lookup(self):
+        ident = self._prepare_with_route("Uline", "uline-email")
+        for change in ({"observation_type": "preview"}, {"evidence": "Prescreened credit offer"},
+                       {"evidence": "Service bill"}, {"received_on": None}, {"received_on": "2090-01-01"}, {}):
+            old = piece(sender="Uline", id="uline-email")
+            old.pop("observation_type")
+            old.update(change)
+            # Simulate an upgrade from a policy which accepted this record.
+            with self.ledger.db() as db:
+                db.execute("UPDATE observations SET payload=? WHERE request_id=?", (json.dumps(old), ident))
+            with patch("mail_stop.execute.read_secret_file", side_effect=AssertionError("credential lookup")):
+                with self.assertRaisesRegex(InputError, "reviewed physical"):
+                    execute_email(self.ledger, ident, from_email="alex@example.invalid", password_file="unused",
+                                  send=True, today=self.today, smtp_factory=lambda *_: self.fail("connected"))
+        self.assertEqual([], self.ledger.get(ident)["events"])
+
+    def test_interrupted_attempt_cannot_be_retried(self):
+        ident = self._prepare_with_route("Uline", "uline-email")
+        smtp = Mock()
+        smtp.send_message.side_effect = KeyboardInterrupt()
+        kwargs = dict(from_email="test@example.invalid", send=True, password="fake",
+                      today=self.today, smtp_factory=lambda *_: smtp)
+        with self.assertRaises(KeyboardInterrupt):
+            execute_email(self.ledger, ident, **kwargs)
+        self.assertEqual("submission_uncertain", self.ledger.get(ident)["summary"]["state"])
+        with self.assertRaises(InputError):
+            execute_email(Ledger(self.ledger.folder), ident, **kwargs)
+        self.assertEqual(1, smtp.send_message.call_count)
+
+    def test_form_attempt_locks_before_prefill_and_requires_positive_confirmation(self):
+        ident = self._prepare_with_route("Valpak", "valpak")
+        def fill(*args):
+            self.assertEqual("submission_uncertain", self.ledger.get(ident)["summary"]["state"])
+            return []
+        module = Mock()
+        module.sync_playwright.return_value.__enter__ = Mock(return_value=Mock())
+        module.sync_playwright.return_value.__exit__ = Mock(return_value=False)
+        with (patch.dict("sys.modules", {"playwright": Mock(), "playwright.sync_api": module}),
+              patch("mail_stop.execute._autofill_visible_inputs", side_effect=fill),
+              patch("mail_stop.execute._detect_captcha_in_page", return_value=True),
+              patch("builtins.input", return_value=""), redirect_stderr(io.StringIO())):
+            result = execute_form(self.ledger, ident, launch=True, record_submitted=True, today=self.today)
+        self.assertFalse(result["submitted"])
+        self.assertEqual("submission_uncertain", result["summary"]["state"])
+        with self.assertRaises(InputError):
+            execute_form(self.ledger, ident, launch=True, today=self.today)
+
+    def test_former_resident_cannot_be_the_form_contact(self):
+        ident = self.ledger.add_plan(plan(HOUSEHOLD, [piece(sender="Valpak", recipient="Taylor Former")]))[0]
+        route = dict(template("valpak"), checked_on=self.today.isoformat(), verification="verified",
+                     scope_confirmed=True, authority_confirmed=True, steps_confirmed=True)
+        attach(self.ledger, ident, route, self.today)
+        self.assertEqual("", execute_form(self.ledger, ident, today=self.today)["fields"]["full_name"])
+        with self.assertRaisesRegex(InputError, "Former-resident"):
+            execute_form(self.ledger, ident, today=self.today, launch=True)
 
     def test_mid_send_smtp_failure_locks_case_as_uncertain(self):
         ident = self._prepare_with_route("Uline", "uline-email")

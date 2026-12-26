@@ -64,7 +64,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(offender["alternate_routes"][0]["directory_id"], "uline-email")
 
         md = render_audit_markdown(report)
-        self.assertIn("Repeat Offenders — Escalation Recommended", md)
+        self.assertIn("Past the window — review only", md)
         self.assertIn("uline-email", md)
 
     def test_cli_run_and_audit_offline(self):

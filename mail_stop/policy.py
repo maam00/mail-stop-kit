@@ -13,13 +13,38 @@ from datetime import date
 
 KINDS = {"advertisement", "potentially_important", "personal", "unknown"}
 MAIL_CLASSES = {"first_class", "marketing", "periodical", "unknown"}
+OBSERVATION_TYPES = {"physical", "preview", "unknown"}
 ENDORSEMENTS = {"Return Service Requested", "Address Service Requested", "Change Service Requested",
                 "Electronic Service Requested", "Forwarding Service Requested"}
 REVIEW_FIELDS = {"sender", "recipient", "address", "kind", "mail_class", "endorsements", "evidence"}
 PROTECTED_CUES = re.compile(
-    r"\b(?:open enrollment|benefits enrollment|explanation of benefits|payment due|amount due|"
-    r"past due|minimum payment|jury summons|renewal notice|tax notice|court notice|collection notice)\b", re.I)
-OCCUPANT = re.compile(r"(?:^|\bor\b)\s*(?:current\s+)?(?:resident|occupant|householder)\s*(?:$|\bor\b)", re.I)
+    r"\b(?:open enrollment|benefits? (?:enrollment|notice)|explanation of benefits|eob|medical records?|"
+    r"medicare summary notice|health insurance cards?|test results?|health information|"
+    r"payment due|amount due|balance due|past due|minimum payment|account balance|check enclosed|"
+    r"(?:account|billing|bank|service|mortgage|monthly|annual|medical|hospital) statements?|invoices?|"
+    r"(?:utility|service|medical|hospital|renewal) bills?|bill enclosed|^bill$|"
+    r"jury (?:summons|duty|service)|renewal notice|tax (?:notice|documents?|forms?|returns?)|w 2|1099|"
+    r"(?:court|legal|eviction|foreclosure|collections?|delinquency) notice|summons|debt collect(?:or|ion)|"
+    r"court hearing|notice of (?:hearing|garnishment|eviction|foreclosure|termination)|"
+    r"internal revenue service|social security administration|social security number|irs|ssa|dmv|"
+    r"department of motor vehicles|superior court|district court|official (?:election|government) mail|ballot)\b", re.I)
+PRESCREEN_CUES = re.compile(r"\b(?:pre ?screen(?:ed|ing)?|opt ?out ?prescreen|pre ?approved (?:credit|insurance))\b")
+PREVIEW_CUES = re.compile(r"\b(?:preview|informed delivery|digest)\b")
+UNCERTAIN_RECEIPT = re.compile(
+    r"\b(?:(?:delivery|receipt|arrival) (?:is )?(?:still )?"
+    r"(?:unverified|unconfirmed|unknown|uncertain|pending|not (?:yet )?(?:confirmed|verified))|"
+    r"(?:unconfirmed|unverified|uncertain) (?:physical )?(?:receipt|delivery)|"
+    r"(?:not|never|hasn t|haven t|wasn t) (?:yet )?(?:physically |actually )?(?:arrived|received|delivered)|"
+    r"no (?:physical |confirmed )(?:receipt|delivery|envelope|mail)|"
+    r"no (?:delivery|envelope)(?:$| confirmed| yet| received| today| recorded))\b")
+SCAN_ID = re.compile(r"scan-[0-9a-f]{16}", re.I)
+EMAIL_ID = re.compile(r"id-[0-9a-f]{16}", re.I)
+OCCUPANT = re.compile(
+    r"(?:^|\bor\b)\s*(?:(?:current )?(?:resident|occupant|householder)|(?:postal|residential) customer)"
+    r"\s*(?:$|\bor\b)")
+OCCUPANT_CUE = re.compile(
+    r"\b(?:(?:or|current) (?:resident|occupant|householder)|(?:resident|occupant|householder) or|"
+    r"^(?:resident|occupant|householder)$|(?:postal|residential) customer)\b")
 RETURN_NOTE = ('For a confirmed former resident, leave the envelope unopened, mark "Not at this address" '
                'without covering the address, and return it to the carrier or a USPS collection box. '
                'This does not prove a sender changed its records.')
@@ -78,13 +103,46 @@ def validate_household(value):
     return out
 
 
+def _source_type(piece):
+    """A legacy manual entry has no type. Keep that absence stable on replay."""
+    declared = piece.get("observation_type")
+    if "observation_type" in piece and (not isinstance(declared, str) or declared not in OBSERVATION_TYPES):
+        raise InputError("observation_type must be physical, preview or unknown.")
+    evidence = normalize(piece.get("evidence", ""))
+    ident = piece.get("id", "").strip()
+    # Reserved ingest IDs and conflicting evidence trump an asserted delivery.
+    if declared == "preview" or EMAIL_ID.fullmatch(ident) or PREVIEW_CUES.search(evidence):
+        return "preview"
+    if UNCERTAIN_RECEIPT.search(evidence):
+        return "unknown"
+    if declared is None and (SCAN_ID.fullmatch(ident) or evidence.startswith("local scan photo ")):
+        return "unknown"
+    return declared
+
+
+def observation_type(piece):
+    """Only an explicit, uncontradicted declaration can support a physical count."""
+    return _source_type(piece) or "unknown"
+
+
+def protected_cues(piece):
+    return any(PROTECTED_CUES.search(normalize(piece.get(key, ""))) for key in ("evidence", "sender"))
+
+
+def prescreen(piece):
+    return bool(piece.get("prescreen_notice") or PRESCREEN_CUES.search(normalize(piece.get("evidence", ""))))
+
+
 def validate_piece(value):
     allowed = {"id", "sender", "recipient", "address", "kind", "evidence", "current_resident", "is_mailpiece",
                "reviewed_fields", "mail_class", "endorsements", "prescreen_notice", "forwarded", "lookalike",
-               "received_on"}
+               "received_on", "observation_type"}
     exact_keys(value, allowed, "Mailpiece")
     out = {key: text(value.get(key, ""), key, 2000 if key == "evidence" else 400, allow_empty=key != "id")
            for key in ("id", "sender", "recipient", "address", "evidence")}
+    source = _source_type(value)
+    if source is not None:
+        out["observation_type"] = source
     out["kind"] = value.get("kind", "unknown")
     out["mail_class"] = value.get("mail_class", "unknown")
     if not isinstance(out["kind"], str) or not isinstance(out["mail_class"], str) or out["kind"] not in KINDS or out["mail_class"] not in MAIL_CLASSES:
@@ -112,7 +170,7 @@ def validate_piece(value):
 def recipient_role(piece, household):
     name = normalize(piece["recipient"])
     # Literal wording is recognized even if an extractor missed its boolean.
-    if piece["current_resident"] or OCCUPANT.search(name) or name in {"postal customer", "residential customer"}:
+    if piece["current_resident"] or OCCUPANT.search(name):
         return "current_resident"
     if name and name in {normalize(n) for n in household["residents"]}:
         return "household"
@@ -124,9 +182,15 @@ def recipient_role(piece, household):
 def decide(piece, household):
     role = recipient_role(piece, household)
     result = {"recipient_role": role, "route": "review", "reason": "Review this piece before preparing any request.",
-              "return_note": None, "protected": bool(PROTECTED_CUES.search(piece["evidence"]))}
+              "return_note": None, "protected": protected_cues(piece)}
     if not piece["is_mailpiece"]:
         return {**result, "route": "ignore_nonmail", "reason": "Not a mailpiece."}
+    # Pre-schema manual observations remain usable for local planning only.
+    # Do not manufacture a physical delivery for the recurrence audit.
+    if piece.get("observation_type") == "preview":
+        return {**result, "reason": "A preview does not prove delivery. Record the physical envelope separately if it arrives."}
+    if piece.get("observation_type") == "unknown":
+        return {**result, "reason": "Confirm physical receipt and the delivery date before using this observation."}
     reviewed = set(piece["reviewed_fields"])
     if not {"recipient", "address"} <= reviewed or not piece["address"]:
         return {**result, "reason": "A person must check the recipient and full delivery address, including the unit."}
@@ -134,23 +198,27 @@ def decide(piece, household):
         return {**result, "reason": "The observed address does not match the confirmed household address; do not guess a unit or old address."}
     if piece["forwarded"]:
         return {**result, "reason": "Forwarded mail needs review of the original and forwarding addresses before making record-correction claims."}
+    if role != "current_resident" and OCCUPANT_CUE.search(normalize(piece["evidence"])):
+        return {**result, "reason": "Check the full recipient text, including occupant wording above the address window."}
     if role == "unknown":
         return {**result, "reason": "An unfamiliar name is not a confirmed former resident. Ask the household before using that claim."}
-    if piece["lookalike"]:
+    if piece["lookalike"] or re.search(r"[\n@]|https?://", piece["sender"], re.I):
         return {**result, "reason": "Verify this sender independently; the envelope may imitate an official notice."}
+    if prescreen(piece) and role != "household":
+        return {**result, "protected": True, "reason": "Only the named consumer can act on this prescreened offer. Do not use another person's identity or change their preferences."}
     if role == "former_resident":
         result["return_note"] = RETURN_NOTE
         if piece["kind"] == "advertisement" and not result["protected"]:
-            if {"sender", "kind"} <= reviewed and piece["sender"].strip():
+            if {"sender", "kind"} <= reviewed and normalize(piece["sender"]):
                 if {"mail_class", "endorsements"} <= reviewed and piece["mail_class"] == "marketing" and not piece["endorsements"]:
                     return {**result, "route": "draft_former_resident", "reason": "Unendorsed undeliverable Marketing Mail is disposed of by USPS. Prepare a sender-specific correction as the current occupant."}
                 return {**result, "route": "draft_former_resident", "reason": "Prepare a sender-specific advertising correction as the current occupant. Returning a piece is not proof of list correction."}
         return {**result, "route": "return_unopened", "reason": "Confirmed former resident. Return the sealed piece; do not act on their accounts or notices."}
     if result["protected"] or piece["kind"] != "advertisement":
         return {**result, "protected": True, "reason": "Keep this out of advertising removals. Envelope wording does not establish its contents or an amount due."}
-    if not {"sender", "kind"} <= reviewed or not piece["sender"].strip():
+    if not {"sender", "kind"} <= reviewed or not normalize(piece["sender"]):
         return {**result, "reason": "Check the sender and advertising classification before preparing a removal draft."}
-    if piece["prescreen_notice"]:
+    if prescreen(piece):
         return {**result, "route": "self_service_prescreen", "reason": "Use the named consumer's own OptOutPrescreen process. A current-occupant role does not authorize changing someone else's credit-file preferences."}
     return {**result, "route": "draft_occupant" if role == "current_resident" else "draft_household",
             "reason": "Prepare an advertising-only request. Verify the sender's official contact route before any submission."}
@@ -188,6 +256,29 @@ def draft(piece, household, decision):
                "destination": None}
     request["id"] = request_id(request)
     return request
+
+
+def require_dispatch_evidence(entry, *, today=None):
+    """Revalidate historical advertising drafts before any provider access."""
+    request = entry["request"]
+    if request["kind"] in {"household_kit", "delivery_correction"}:
+        return  # Separate destinations, authority checks and exact-PDF approval.
+    if request["kind"] == "former_resident":
+        raise InputError("Former-resident corrections require manual review as the current occupant. Never act as them.")
+    household = {
+        "address": request["address"],
+        "residents": [request["recipient"]] if request["kind"] == "household" else [],
+        "former_residents": [],
+    }
+    for raw in entry["observations"]:
+        piece = validate_piece(raw)
+        if observation_type(piece) != "physical" or not piece["received_on"]:
+            continue
+        if date.fromisoformat(piece["received_on"]) > (today or date.today()):
+            continue
+        if draft(piece, household, decide(piece, household)) == request:
+            return
+    raise InputError("This draft lacks a dated, reviewed physical ad under current rules. Check the original case locally.")
 
 
 def plan(household_value, pieces_value):

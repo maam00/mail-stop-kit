@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .ledger import canonical, now
 from .letter_pdf import render_letter
-from .policy import InputError, address_key, exact_keys, normalize, text
+from .policy import InputError, address_key, exact_keys, normalize, text, require_dispatch_evidence
 from .routes import postal_route
 
 API = "https://api.lob.com/v1/letters"
@@ -143,6 +143,8 @@ def prepare(ledger, request_id, addresses, *, mode="test", service="none", price
     sender, recipient = address(addresses.get("from")), address(addresses.get("to"))
     entry = ledger.get(request_id)
     request = entry["request"]
+    if mode == "live":
+        require_dispatch_evidence(entry, today=(clock or datetime.now(timezone.utc)).date())
     if request["kind"] == "household_kit":
         if normalize(sender["name"]) not in {normalize(n) for n in request["kit_residents"]}:
             raise InputError("The kit return name must be a confirmed current resident, not a former recipient.")
@@ -361,6 +363,7 @@ def send(ledger, ident, key_file, *, allow_live=False, transport=None, clock=Non
         if row["mode"] == "live" and not allow_live:
             raise InputError("Live mode additionally requires --allow-live for this paid action.")
         mode = row["mode"]
+    require_dispatch_evidence(ledger.get(row["request_id"]), today=(clock or datetime.now(timezone.utc)).date())
     key = read_key(key_file, mode)
     key_hash = digest(key.encode())
     with ledger.db() as db:

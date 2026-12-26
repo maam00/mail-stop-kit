@@ -1,16 +1,20 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mail-stop-kit"
-version = "0.3.0"
-description = "Local-first autonomous US physical mail agent: Informed Delivery pull, BYOK Vision extraction, Morning Briefs, opt-out execution, recurrence audit, review UI, and MCP server"
+version = "0.4.0rc1"
+description = "Review US paper mail locally and check repeat advertising against saved requests with Codex, Claude Code or Python."
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
 authors = [{name = "EarlyCo Inc."}]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/maam00/mail-stop-kit"
+Issues = "https://github.com/maam00/mail-stop-kit/issues"
 
 [project.optional-dependencies]
 lob = ["reportlab>=4.4,<5"]

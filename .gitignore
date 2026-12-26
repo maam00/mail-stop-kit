@@ -12,3 +12,9 @@ dist/
 .DS_Store
 coverage.xml
 .coverage
+.mail-stop-demo-v1
+/household.json
+/mail.json
+/sources.json
+/images/
+/digests/

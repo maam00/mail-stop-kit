@@ -8,6 +8,7 @@ empty for newly extracted pieces so human confirmation remains explicit).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -212,11 +213,13 @@ def _coerce_extracted_fields(existing_piece: dict, extracted: dict, *, provider:
         "kind": kind,
         "mail_class": mail_class,
         "endorsements": endorsements,
-        "current_resident": bool(extracted.get("current_resident", existing_piece["current_resident"])),
-        "prescreen_notice": bool(extracted.get("prescreen_notice", existing_piece["prescreen_notice"])),
-        "forwarded": bool(extracted.get("forwarded", existing_piece["forwarded"])),
-        "lookalike": bool(extracted.get("lookalike", existing_piece["lookalike"])),
-        "is_mailpiece": bool(extracted.get("is_mailpiece", existing_piece["is_mailpiece"])),
+        # Let validate_piece reject string booleans. bool("false") would invent occupant wording.
+        # Never take observation_type, dates, IDs or human review from the model.
+        "current_resident": extracted.get("current_resident", existing_piece["current_resident"]),
+        "prescreen_notice": extracted.get("prescreen_notice", existing_piece["prescreen_notice"]),
+        "forwarded": extracted.get("forwarded", existing_piece["forwarded"]),
+        "lookalike": extracted.get("lookalike", existing_piece["lookalike"]),
+        "is_mailpiece": extracted.get("is_mailpiece", existing_piece["is_mailpiece"]),
         "evidence": combined_evidence,
         # CRITICAL INVARIANT: Model extraction NEVER counts as human review.
         "reviewed_fields": [],
@@ -227,7 +230,7 @@ def _coerce_extracted_fields(existing_piece: dict, extracted: dict, *, provider:
 def extract_workspace(
     data_dir,
     *,
-    provider: str = "gemini",
+    provider: str,
     model: str | None = None,
     api_key: str | None = None,
     api_key_file=None,
@@ -276,15 +279,24 @@ def extract_workspace(
             skipped_already_extracted.append(pid)
             updated_pieces.append(piece)
             continue
-        image_path = Path(meta["image_path"]) if meta.get("image_path") else None
+        # Use the local staged file, never an arbitrary absolute path from metadata.
+        image_name = meta.get("image_file")
+        if image_name and (not isinstance(image_name, str) or Path(image_name).name != image_name):
+            raise InputError("Invalid staged image name.")
+        image_path = folder / "images" / image_name if image_name else None
         if not image_path or not image_path.is_file() or image_path.suffix.lower() == ".pdf":
             skipped_no_image.append(pid)
             updated_pieces.append(piece)
             continue
 
+        if image_path.is_symlink() or image_path.parent.is_symlink() or image_path.stat().st_nlink != 1:
+            raise InputError("Use an ordinary image inside the private staging area.")
+        image_data = image_path.read_bytes()
+        if hashlib.sha256(image_data).hexdigest() != meta.get("image_sha256"):
+            raise InputError("Staged image has changed. Check it locally before extraction.")
         mime = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
         url, headers, payload = _build_provider_request(
-            provider_key, resolved_model, image_path.read_bytes(), mime, api_key=resolved_key, ollama_url=ollama_url
+            provider_key, resolved_model, image_data, mime, api_key=resolved_key, ollama_url=ollama_url
         )
         raw_resp = post_fn(url, headers, payload)
         parsed = _strip_json_fences(_extract_response_text(provider_key, raw_resp))

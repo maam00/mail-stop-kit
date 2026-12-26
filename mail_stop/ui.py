@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 import secrets
 from datetime import date
 from http import HTTPStatus
@@ -17,9 +18,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .audit import audit_recurrence, render_audit_markdown
 from .brief import build_brief, render_ics, render_markdown, render_reminders_applescript
 from .execute import execute_email, execute_form
-from .ingest import _write_private_json
+from .ingest import _write_private_json, staged_mail
+from .workspace import ledger_dir as resolve_ledger_dir, prepare
 from .ledger import Ledger, validate_event
-from .policy import InputError, plan, validate_household, validate_piece
+from .policy import InputError, plan, validate_household
 from .routes import attach, next_step, search as search_routes, template as route_template
 
 MAX_BODY_BYTES = 2_000_000
@@ -146,7 +148,7 @@ HTML_TEMPLATE = """<!doctype html>
     <span class="pill">100% Local · Loopback Only</span>
   </div>
   <nav id="tabs">
-    <button data-tab="review" class="active">1-Tap Approval Queue</button>
+    <button data-tab="review" class="active">Review Queue</button>
     <button data-tab="drafts">Drafts &amp; Execute</button>
     <button data-tab="audit">Recurrence Audit</button>
     <button data-tab="brief">Morning Brief</button>
@@ -177,7 +179,7 @@ HTML_TEMPLATE = """<!doctype html>
     <div class="card">
       <div class="card-header">
         <div>
-          <strong>Closed-Loop Recurrence Audit (45-day window)</strong>
+          <strong>Repeat mail after a request · sender-specific review windows</strong>
           <div class="muted">Detects senders still mailing after your opt-out submission and recommends escalations.</div>
         </div>
       </div>
@@ -334,8 +336,15 @@ function renderReview() {
                 ${["unknown","marketing","first_class","periodical"].map(k => `<option value="${k}" ${p.mail_class===k?"selected":""}>${k}</option>`).join("")}
               </select>
             </div>
-            <div><label>Observed date</label><input type="date" name="received_on" value="${esc(p.received_on || "")}"></div>
-            <div><label>Delivery address</label><textarea name="address" style="min-height:42px;">${esc(p.address || STATE.household.address)}</textarea></div>
+            <div><label>Delivery evidence</label>
+              <select name="observation_type" ${p.observation_type==="preview"?"disabled":""}>
+                <option value="unknown">Unconfirmed</option>
+                <option value="physical" ${p.observation_type==="physical"?"selected":""}>Physical piece in hand</option>
+                <option value="preview" ${p.observation_type==="preview"?"selected":""}>Preview only · add delivery separately</option>
+              </select>
+            </div>
+            <div><label>Observed date (check against delivery)</label><input type="date" name="received_on" value="${esc(p.received_on || "")}"></div>
+            <div><label>Delivery address</label><textarea name="address" style="min-height:42px;">${esc(p.address || "")}</textarea></div>
           </div>
           <div style="margin-top:8px;"><label>Visible cues / evidence</label><textarea name="evidence">${esc(p.evidence)}</textarea></div>
           <div class="checks">
@@ -346,15 +355,20 @@ function renderReview() {
             <label><input type="checkbox" name="is_mailpiece" ${p.is_mailpiece?"checked":""}> Real mailpiece</label>
           </div>
           <div class="checks" style="background:var(--surface-2);padding:8px 10px;border-radius:7px;">
-            <strong style="font-size:12px;">I checked:</strong>
-            ${["sender","recipient","address","kind","mail_class","evidence"].map(f =>
+            <strong>Endorsements on the piece</strong>
+            ${["Return","Address","Change","Electronic","Forwarding"].map(k => k + " Service Requested").map(k =>
+              `<label><input type="checkbox" name="endorsements" value="${k}" ${p.endorsements.includes(k)?"checked":""}> ${k}</label>`
+            ).join("")}
+          </div>
+          <div class="checks">
+            <strong>I checked:</strong>
+            ${["sender","recipient","address","kind","mail_class","endorsements","evidence"].map(f =>
               `<label><input type="checkbox" name="rev_${f}" ${rev.has(f)?"checked":""}> ${f}</label>`
             ).join("")}
           </div>
           ${matchHtml}
           <div class="actions">
             <button type="submit" class="btn primary">Save Review</button>
-            <button type="button" class="btn btn-confirm-all">Check Core Fields &amp; Save</button>
           </div>
         </form>
       </div>
@@ -362,11 +376,11 @@ function renderReview() {
   }).join("");
 
   container.querySelectorAll(".piece-form").forEach(form => {
-    const save = async (autoCheckCore) => {
+    const save = async () => {
       const fd = new FormData(form);
       const rev = [];
-      for (const f of ["sender","recipient","address","kind","mail_class","evidence"]) {
-        if (fd.get("rev_" + f) === "on" || (autoCheckCore && ["sender","recipient","address","kind"].includes(f))) {
+      for (const f of ["sender","recipient","address","kind","mail_class","endorsements","evidence"]) {
+        if (fd.get("rev_" + f) === "on") {
           rev.push(f);
         }
       }
@@ -377,6 +391,8 @@ function renderReview() {
         address: fd.get("address") || "",
         kind: fd.get("kind") || "unknown",
         mail_class: fd.get("mail_class") || "unknown",
+        observation_type: fd.get("observation_type") || "preview",
+        endorsements: fd.getAll("endorsements"),
         received_on: fd.get("received_on") || null,
         evidence: fd.get("evidence") || "",
         current_resident: fd.get("current_resident") === "on",
@@ -394,8 +410,7 @@ function renderReview() {
         toast("Error: " + err.message);
       }
     };
-    form.addEventListener("submit", e => { e.preventDefault(); save(false); });
-    form.querySelector(".btn-confirm-all").addEventListener("click", () => save(true));
+    form.addEventListener("submit", e => { e.preventDefault(); save(); });
   });
 }
 
@@ -407,7 +422,7 @@ function renderDrafts() {
   }
   container.innerHTML = STATE.ledger.map(item => {
     const req = item.request, sum = item.summary, step = item.next_step;
-    const latestRoute = item.routes.length ? item.routes[item.routes.length - 1] : null;
+    const latestRoute = step.next === "ready_for_review" && req.kind !== "former_resident" && item.routes.length ? item.routes[item.routes.length - 1] : null;
     let actionLink = "";
     if (latestRoute && latestRoute.channel === "form") {
       actionLink = `<a class="btn primary" href="${esc(latestRoute.destination)}" target="_blank" rel="noopener noreferrer">Open Official Opt-Out Form ↗</a>`;
@@ -417,9 +432,18 @@ function renderDrafts() {
     } else if (latestRoute && latestRoute.channel === "phone") {
       actionLink = `<span class="pill info">Call: ${esc(latestRoute.destination)}</span>`;
     }
-    const suggestions = item.directory_matches || [];
+    const suggestions = step.next === "verify_route" ? item.directory_matches || [] : [];
     const suggestBtns = suggestions.map(s =>
-      `<button class="btn btn-attach-dir" data-id="${esc(req.id)}" data-dir="${esc(s.directory_id)}">Verify &amp; Attach ${esc(s.directory_id)} (${esc(s.channel)})</button>`
+      `<form class="route-review" data-id="${esc(req.id)}" data-dir="${esc(s.directory_id)}">
+        <strong>${esc(s.sender_exact)} · ${esc(s.channel)}</strong> ${esc(s.destination)}
+        <a href="${esc(s.source_url)}" target="_blank" rel="noopener noreferrer">Check original source ↗</a>
+        <p>${esc(s.provider_scope)} · ${esc(s.eligibility)}</p>
+        <ul>${s.required_steps.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+        <label><input type="checkbox" name="scope" required> I checked the sender, scope and destination against the official source today.</label>
+        <label><input type="checkbox" name="authority" required> I can make this request in my own capacity.</label>
+        <label><input type="checkbox" name="steps" required> I checked all required steps and enclosures.</label>
+        <button class="btn" type="submit">Attach reviewed route</button>
+      </form>`
     ).join(" ");
     return `
     <div class="card">
@@ -435,12 +459,13 @@ function renderDrafts() {
       <div class="muted" style="margin-bottom:8px;">${esc(step.instruction)}</div>
       <pre>${esc(req.body)}</pre>
       <div class="actions">
-        <button class="btn btn-copy" data-text="${esc(req.body)}">Copy Draft</button>
+        ${step.next === "ready_for_review" ? `<button class="btn btn-copy" data-text="${esc(req.body)}">Copy Draft</button>` : ""}
         ${actionLink}
         ${suggestBtns}
       </div>
       <form class="record-form actions" data-id="${esc(req.id)}" style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px;">
-        <select name="event" style="max-width:190px;">
+        <select name="event" required style="max-width:190px;">
+          <option value="">Choose an event</option>
           <option value="submitted">submitted</option>
           <option value="acknowledged">acknowledged</option>
           <option value="change_reported">change_reported</option>
@@ -457,6 +482,7 @@ function renderDrafts() {
           <option value="local_note">local_note</option>
         </select>
         <input type="text" name="evidence" placeholder="Short factual note (e.g. Submitted official form)" style="flex:1;min-width:200px;" required>
+        <label>Observation date for mail notes <input type="date" name="observed_on"></label>
         <input type="text" name="reference" placeholder="Receipt / ref (optional)" style="max-width:160px;">
         <button type="submit" class="btn">Record Event</button>
       </form>
@@ -470,15 +496,17 @@ function renderDrafts() {
     });
   });
 
-  container.querySelectorAll(".btn-attach-dir").forEach(btn => {
-    btn.addEventListener("click", async () => {
+  container.querySelectorAll(".route-review").forEach(btn => {
+    btn.addEventListener("submit", async e => {
+      e.preventDefault();
+      const fd = new FormData(btn);
       try {
         await api("/api/attach-directory-route", {
           id: btn.dataset.id,
           directory_id: btn.dataset.dir,
-          scope_confirmed: true,
-          authority_confirmed: true,
-          steps_confirmed: true,
+          scope_confirmed: fd.get("scope") === "on",
+          authority_confirmed: fd.get("authority") === "on",
+          steps_confirmed: fd.get("steps") === "on",
         });
         toast("Verified & attached route " + btn.dataset.dir);
         await refresh();
@@ -498,7 +526,7 @@ function renderDrafts() {
         source: fd.get("source"),
         evidence: fd.get("evidence"),
         reference: fd.get("reference") || null,
-        observed_on: fd.get("event") === "mail_observed" ? new Date().toISOString().slice(0, 10) : null,
+        observed_on: fd.get("event") === "mail_observed" ? fd.get("observed_on") : null,
       };
       try {
         await api("/api/record", body);
@@ -582,12 +610,8 @@ class WorkspaceContext:
         self.mail_path = Path(mail_path).expanduser().absolute() if mail_path else (self.data_dir / "mail.json")
         self.sources_path = self.data_dir / "sources.json"
         self.images_dir = self.data_dir / "images"
-        if ledger_dir:
-            self.ledger_dir = Path(ledger_dir).expanduser().absolute()
-        elif (self.data_dir / "mail-stop.sqlite3").exists():
-            self.ledger_dir = self.data_dir
-        else:
-            self.ledger_dir = self.data_dir / "ledger"
+        default_ledger = resolve_ledger_dir(self.data_dir)
+        self.ledger_dir = resolve_ledger_dir(ledger_dir) if ledger_dir else default_ledger
         self.token = secrets.token_hex(16)
 
     def load_household(self) -> dict:
@@ -601,7 +625,7 @@ class WorkspaceContext:
         raw = json.loads(self.mail_path.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             raise InputError("mail.json must be a JSON array.")
-        return [validate_piece(item) for item in raw]
+        return staged_mail(self.data_dir, raw)
 
     def load_sources(self) -> dict:
         if not self.sources_path.exists():
@@ -623,6 +647,7 @@ class WorkspaceContext:
         for row in plan_value["pieces"]:
             sender = row["piece"]["sender"]
             suggestions[row["piece"]["id"]] = search_routes(sender)["routes"] if sender.strip() else []
+        late = {item["id"] for item in audit_report["repeat_offenders"]}
         enriched_ledger = []
         for entry in ledger_entries:
             sender = entry["request"]["sender"]
@@ -632,7 +657,7 @@ class WorkspaceContext:
             ] if sender.strip() else []
             enriched_ledger.append({
                 **entry,
-                "next_step": next_step(entry),
+                "next_step": next_step(entry, late_ids=late),
                 "directory_matches": matches,
             })
         return {
@@ -648,7 +673,9 @@ class WorkspaceContext:
         }
 
     def save_piece(self, payload: dict) -> dict:
-        updated = validate_piece(payload)
+        updated = staged_mail(self.data_dir, [payload])[0]
+        if updated.get("observation_type") == "physical" and not updated["received_on"]:
+            raise InputError("Check the physical delivery date before saving.")
         pieces = self.load_mail()
         replaced = False
         for i, existing in enumerate(pieces):
@@ -703,6 +730,9 @@ def dispatch_request(
 
     def json_response(status: int, value):
         return make_response(status, "application/json; charset=utf-8", json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+    if "host" in hdrs and not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", hdrs["host"], re.I):
+        return json_response(HTTPStatus.FORBIDDEN, {"error": "Local review only."})
 
     if method == "GET":
         try:
@@ -759,8 +789,8 @@ def dispatch_request(
             if path == "/api/piece":
                 return json_response(HTTPStatus.OK, {"piece": ctx.save_piece(body)})
             if path == "/api/prepare":
-                ids = ctx.ledger().add_plan(plan(ctx.load_household(), ctx.load_mail()))
-                return json_response(HTTPStatus.OK, {"draft_ids": ids, "status": "draft", "submitted": False})
+                result = prepare(ctx.ledger(), plan(ctx.load_household(), ctx.load_mail()))
+                return json_response(HTTPStatus.OK, {**result, "submitted": False})
             if path == "/api/attach-directory-route":
                 ident = body.get("id")
                 dir_id = body.get("directory_id")
@@ -769,9 +799,12 @@ def dispatch_request(
                 route = dict(route_template(dir_id))
                 route["checked_on"] = date.today().isoformat()
                 route["verification"] = "verified"
-                route["scope_confirmed"] = bool(body.get("scope_confirmed"))
-                route["authority_confirmed"] = bool(body.get("authority_confirmed"))
-                route["steps_confirmed"] = bool(body.get("steps_confirmed"))
+                for key in ("scope_confirmed", "authority_confirmed", "steps_confirmed"):
+                    if body.get(key) is not True:
+                        raise InputError("Individually verify scope, authority and required steps first.")
+                    route[key] = True
+                if next_step(ctx.ledger().get(ident))["next"] != "verify_route":
+                    raise InputError("Inspect the existing route and case before making changes.")
                 changed = attach(ctx.ledger(), ident, route)
                 return json_response(HTTPStatus.OK, {"route_added": changed, "next_step": next_step(ctx.ledger().get(ident))})
             if path == "/api/record":
@@ -822,6 +855,9 @@ def _make_handler(ctx: WorkspaceContext):
             return
 
         def _dispatch(self, method: str):
+            if len(self.headers.get_all("Host", [])) != 1:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
             body_bytes = b""
             if method == "POST":
                 try:

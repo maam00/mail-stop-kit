@@ -3,7 +3,7 @@ import json
 import unittest
 from pathlib import Path
 
-from mail_stop.policy import InputError, address_key, office_draft, plan
+from mail_stop.policy import InputError, address_key, observation_type, office_draft, plan, validate_piece
 
 ROOT = Path(__file__).resolve().parents[1]
 HOUSEHOLD = json.loads((ROOT / "examples/household.json").read_text())
@@ -33,7 +33,9 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(result["request"])
 
     def test_current_resident_wins_even_when_reader_flag_is_false(self):
-        for name in ("Taylor Former or Current Resident", "Current Occupant or Taylor Former", "Resident", "Householder", "Postal Customer"):
+        for name in ("Taylor Former or Current Resident", "Current Occupant or Taylor Former", "Resident",
+                     "Householder", "Postal Customer", "Taylor Former OR POSTAL CUSTOMER",
+                     "Residential Customer or Taylor Former"):
             with self.subTest(name=name):
                 result = row(piece(recipient=name, current_resident=False))
                 self.assertEqual(result["decision"]["recipient_role"], "current_resident")
@@ -42,6 +44,15 @@ class RoutingTests(unittest.TestCase):
 
     def test_person_named_resident_is_not_a_generic_occupant(self):
         self.assertEqual(row(piece(recipient="Resident Smith"))["decision"]["recipient_role"], "unknown")
+
+    def test_occupant_wording_only_in_evidence_needs_resolution(self):
+        for evidence in ("Above window: Current Resident", "Occupant or Taylor Former", "Resident",
+                         "Occupant", "Or Postal Customer", "Residential Customer printed over window"):
+            with self.subTest(evidence=evidence):
+                result = row(piece(recipient="Taylor Former", evidence=evidence))
+                self.assertEqual(result["decision"]["route"], "review")
+                self.assertIsNone(result["decision"]["return_note"])
+                self.assertIsNone(result["request"])
 
     def test_review_is_required_even_for_known_recipient(self):
         for fields in ([], ["recipient"], ["address"], ["recipient", "address"]):
@@ -65,11 +76,19 @@ class RoutingTests(unittest.TestCase):
         self.assertNotEqual(address_key("100 Example Lane Unit 14 Exampletown FL 00000"), address_key(HOUSEHOLD["address"]))
 
     def test_protected_visible_cue_overrides_ad_label(self):
-        for cue in ("Explanation of Benefits", "Payment Due", "Jury Summons", "Tax Notice"):
+        for cue in ("Explanation of Benefits", "Payment Due", "Jury Summons", "Tax Notice",
+                    "Benefits notice", "Medicare Summary Notice", "Health insurance card",
+                    "Bill", "Renewal bill", "Hospital statement", "Bank statements", "Annual statement",
+                    "Account balance", "Check enclosed", "Jury service", "Tax return enclosed",
+                    "Collections notice", "Notice of court hearing", "Official Government Mail",
+                    "Notice of garnishment", "Urgent notice of termination"):
             with self.subTest(cue=cue):
-                result = row(piece(evidence=cue))
-                self.assertTrue(result["decision"]["protected"])
-                self.assertIsNone(result["request"])
+                for recipient, expected in (("Alex Example", "review"), ("Current Resident", "review"),
+                                            ("Taylor Former", "return_unopened")):
+                    result = row(piece(recipient=recipient, evidence=cue))
+                    self.assertTrue(result["decision"]["protected"])
+                    self.assertEqual(result["decision"]["route"], expected)
+                    self.assertIsNone(result["request"])
 
     def test_former_resident_important_mail_returns_without_account_action(self):
         result = row(piece(recipient="Taylor Former", evidence="Payment due"))
@@ -83,8 +102,53 @@ class RoutingTests(unittest.TestCase):
 
     def test_former_prescreen_offer_does_not_change_credit_preferences(self):
         result = row(piece(recipient="Taylor Former", prescreen_notice=True))
-        self.assertEqual(result["request"]["kind"], "former_resident")
-        self.assertIn("not on that person's behalf", result["request"]["body"])
+        self.assertEqual(result["decision"]["route"], "review")
+        self.assertIsNone(result["decision"]["return_note"])
+        self.assertIsNone(result["request"])
+
+    def test_legacy_manual_keeps_stable_plan_without_claiming_physical_delivery(self):
+        current = piece()
+        legacy = current.copy()
+        legacy.pop("observation_type")
+        original = row(legacy)
+        self.assertNotIn("observation_type", original["piece"])
+        self.assertEqual(observation_type(original["piece"]), "unknown")
+        self.assertEqual(observation_type(current), "physical")
+        self.assertEqual(original["request"], row(current)["request"])
+        self.assertEqual(validate_piece(original["piece"]), original["piece"])
+
+    def test_pre_schema_files_cannot_turn_into_proof_by_losing_their_type(self):
+        for changes, expected in (
+            ({"evidence": "Digest only"}, "preview"),
+            ({"evidence": "Physical delivery unverified"}, "unknown"),
+            ({"id": "id-1234567890abcdef"}, "preview"),
+            ({"id": "scan-1234567890abcdef"}, "unknown"),
+            ({"evidence": "Local scan/photo (file.jpg); staged image"}, "unknown"),
+        ):
+            with self.subTest(changes=changes):
+                legacy = piece(**changes)
+                legacy.pop("observation_type")
+                self.assertEqual(row(legacy)["piece"]["observation_type"], expected)
+                self.assertIsNone(row(legacy)["request"])
+
+    def test_contradictory_receipt_overrides_a_physical_label(self):
+        for evidence in ("No envelope received", "Delivery not yet confirmed", "Not yet received",
+                         "Never actually delivered", "No delivery confirmed", "No delivery yet",
+                         "No physical mail yet", "Delivery still pending", "Hasn't arrived",
+                         "Mail wasn’t physically delivered"):
+            with self.subTest(evidence=evidence):
+                raw = piece(recipient="Taylor Former", observation_type="physical", evidence=evidence)
+                self.assertEqual(observation_type(raw), "unknown")
+                result = row(raw)
+                self.assertEqual(result["piece"]["observation_type"], "unknown")
+                self.assertEqual(result["decision"]["route"], "review")
+                self.assertIsNone(result["decision"]["return_note"])
+                self.assertIsNone(result["request"])
+
+    def test_delivery_promotion_is_not_a_denial_of_receipt(self):
+        result = row(piece(evidence="No delivery fees for the first month"))
+        self.assertEqual(result["piece"]["observation_type"], "physical")
+        self.assertEqual(result["decision"]["route"], "draft_household")
 
     def test_unknown_or_personal_mail_never_gets_advertising_template(self):
         for kind in ("unknown", "personal", "potentially_important"):
@@ -115,6 +179,7 @@ class ValidationTests(unittest.TestCase):
     def test_invalid_values_fail_without_echoing_private_content(self):
         for change in ({"kind": []}, {"mail_class": {}}, {"current_resident": "false"}, {"reviewed_fields": "recipient"},
                        {"recipient": "secret\x1b[2J"}, {"received_on": "2026-02-30"}, {"received_on": 123},
+                       {"observation_type": "delivered"}, {"observation_type": None}, {"observation_type": []},
                        {"endorsements": ["Made Up Endorsement"]}, {"extra_private_field": "never echo this"}):
             with self.subTest(change=change):
                 with self.assertRaises(InputError) as error:

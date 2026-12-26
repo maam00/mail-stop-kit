@@ -1,23 +1,24 @@
-"""Closed-loop recurrence auditor and escalation planner.
+"""Compare a submitted advertising request with reviewed physical observations.
 
-Cross-checks newly observed mail against prior ledger submissions to detect
-repeat offenders past their processing window, rank top recurring junk/former-
-resident senders, and recommend concrete next escalations without ever claiming
-unverified mail reduction.
+A case, an observation of an individual piece, and a note about that piece
+have different identities. Neither a note nor a provider reply proves delivery.
 """
 from __future__ import annotations
 
-from collections import Counter
-from datetime import date, datetime
+from collections import Counter, defaultdict
+from datetime import date
 
-from .policy import address_key, normalize
-from .routes import search as search_routes
+from .policy import (
+    InputError, address_key, decide, normalize, observation_type, prescreen, protected_cues,
+)
+from .routes import next_step, processing_days, search as search_routes, submission_route
 
 DEFAULT_PROCESSING_WINDOW_DAYS = 45
+ROLES = {"household": "household", "occupant": "current_resident", "former_resident": "former_resident"}
 
 
 def _parse_iso_day(value: str | None) -> date | None:
-    if not value or not isinstance(value, str):
+    if not isinstance(value, str):
         return None
     try:
         return date.fromisoformat(value[:10])
@@ -41,26 +42,134 @@ def _change_reported_date(entry: dict) -> date | None:
         for e in entry.get("events", [])
         if e["kind"] == "change_reported"
     ]
-    valid = [d for d in dates if d is not None]
-    return max(valid) if valid else None
+    return max((d for d in dates if d is not None), default=None)
 
 
 def _alternative_routes(sender: str, used_channel: str | None) -> list[dict]:
-    if not sender.strip():
+    # Directory suggestions are unverified research. Never propose a fuzzy match.
+    if not used_channel or not normalize(sender):
         return []
-    matches = search_routes(sender)["routes"]
-    exact = [r for r in matches if normalize(r["sender_exact"]) == normalize(sender)]
-    pool = exact or matches
     return [
-        {
-            "directory_id": r["directory_id"],
-            "channel": r["channel"],
-            "destination": r["destination"],
-            "source_url": r["source_url"],
-        }
-        for r in pool
-        if r["channel"] != used_channel
+        {k: route[k] for k in ("directory_id", "channel", "destination", "source_url")}
+        for route in search_routes(sender)["routes"]
+        if route["channel"] != used_channel and normalize(route["sender_exact"]) == normalize(sender)
     ]
+
+
+def _exclusion(piece, req, household):
+    if not piece["is_mailpiece"]:
+        return "not_mail"
+    source = observation_type(piece)
+    if source != "physical":
+        return "preview" if source == "preview" else "unconfirmed_delivery"
+    if protected_cues(piece):
+        return "protected"
+    if prescreen(piece):
+        return "prescreen"
+    if piece["kind"] != "advertisement":
+        return "not_advertising"
+    if not {"sender", "recipient", "address", "kind"} <= set(piece["reviewed_fields"]):
+        return "unreviewed"
+    if not normalize(piece["sender"]) or normalize(piece["sender"]) != normalize(req["sender"]):
+        return "sender_mismatch"
+    if address_key(piece["address"]) != address_key(req["address"]):
+        return "address_mismatch"
+    if piece["lookalike"] or piece["forwarded"]:
+        return "ambiguous"
+
+    # Reapply today's policy even for saved observations. Without a current
+    # roster only the original case's explicitly recorded name and role apply.
+    if household is None:
+        household = {
+            "address": req["address"],
+            "residents": [req["recipient"]] if req["kind"] == "household" else [],
+            "former_residents": [req["recipient"]] if req["kind"] == "former_resident" else [],
+        }
+    decision = decide(piece, household)
+    if decision["recipient_role"] != ROLES[req["kind"]]:
+        return "role_mismatch"
+    if req["kind"] != "occupant" and normalize(piece["recipient"]) != normalize(req["recipient"]):
+        return "recipient_mismatch"
+    if decision["route"] != "draft_" + req["kind"]:
+        return "ambiguous"
+    return None
+
+
+def _row(ident, day, source, reason):
+    return {"piece_id": ident, "date": day, "source": source, "reason": reason,
+            "counted": reason in {"within_window", "past_window"}, "late": reason == "past_window"}
+
+
+def _observations(entry, staged, household, submitted, today, days, conflicts):
+    """One vote per stable local ID, even when ledger and staging both contain it."""
+    req = entry["request"]
+    by_id = defaultdict(list)
+    for source, pieces in (("ledger_piece", entry.get("observations", [])), ("staged_mail", staged)):
+        for piece in pieces:
+            seen = _parse_iso_day(piece.get("received_on"))
+            if not seen:
+                reason = "missing_date"
+            elif seen <= submitted:
+                reason = "on_or_before_submission"
+            elif seen > today:
+                reason = "future_date"
+            else:
+                reason = _exclusion(piece, req, household)
+                if reason is None:
+                    reason = "past_window" if (seen - submitted).days > days else "within_window"
+            by_id[piece["id"]].append(_row(piece["id"], piece.get("received_on"), source, reason))
+
+    rows = []
+    counted = set()
+    for ident, copies in by_id.items():
+        # A reused ID with conflicting dates or eligibility needs a human.
+        # Do not silently take whichever snapshot happened to arrive first.
+        conflict = ident in conflicts or len({(r["date"], r["reason"]) for r in copies}) > 1
+        for row in copies:
+            if conflict and row["counted"]:
+                row = _row(ident, row["date"], row["source"], "id_conflict")
+            if row["counted"]:
+                key = (ident, row["date"])
+                if key in counted:
+                    row = _row(ident, row["date"], row["source"], "duplicate")
+                counted.add(key)
+            rows.append(row)
+
+    for index, event in enumerate(entry.get("events", []), start=1):
+        if event["kind"] != "mail_observed":
+            continue
+        # Old free-text notes lack reviewed sender/role/unit/kind. Retain their
+        # provenance but never infer those fields from a date or text similarity.
+        ident, seen = event.get("reference"), event.get("observed_on")
+        if event["source"] == "selected_digest":
+            reason = "preview"
+        elif (ident, seen) in counted:
+            reason = "duplicate"
+        else:
+            reason = "unverified_note"
+        rows.append(_row(ident if ident in by_id else f"event-{index}", seen, "ledger_event", reason))
+    return rows
+
+
+def _ambiguous_ids(entries, staged_rows):
+    """A single ID cannot refer to ads for two different scopes or senders."""
+    targets = defaultdict(set)
+    for entry in entries:
+        if entry["request"]["kind"] in ROLES:
+            for piece in entry.get("observations", []):
+                targets[piece["id"]].add(entry["request"]["id"])
+    for row in staged_rows:
+        targets[row["piece"]["id"]].add((row.get("request") or {}).get("id"))
+    return {ident for ident, values in targets.items() if len(values) > 1}
+
+
+def has_late_ledger_ad(entry, today):
+    """Apply the same evidence rule to the single-case agenda, without a staged batch."""
+    submitted = _submission_date(entry)
+    if entry["request"]["kind"] not in ROLES or not submitted or submitted >= today:
+        return False
+    days = processing_days(submission_route(entry)) or DEFAULT_PROCESSING_WINDOW_DAYS
+    return any(row["late"] for row in _observations(entry, [], None, submitted, today, days, set()))
 
 
 def audit_recurrence(
@@ -68,177 +177,124 @@ def audit_recurrence(
     *,
     plan_value: dict | None = None,
     today: date | None = None,
-    window_days: int = DEFAULT_PROCESSING_WINDOW_DAYS,
+    window_days: int | None = None,
 ) -> dict:
-    """Audit submitted opt-outs against later observations and build an escalation report."""
+    """Flag a case only for an in-scope physical ad strictly past its window."""
     today = today or date.today()
-    pieces = [row["piece"] for row in (plan_value or {}).get("pieces", [])]
-    decisions = {row["piece"]["id"]: row["decision"] for row in (plan_value or {}).get("pieces", [])}
+    if window_days is not None and (type(window_days) is not int or window_days < 1):
+        raise InputError("The audit window must be a positive whole number of days.")
+    staged_rows = (plan_value or {}).get("pieces", [])
+    conflicts = _ambiguous_ids(ledger_entries, staged_rows)
+    staged = defaultdict(list)
+    advertising, former = Counter(), Counter()
+    for row in staged_rows:
+        piece = row["piece"]
+        staged[normalize(piece["sender"])].append(piece)
+        seen = _parse_iso_day(piece.get("received_on"))
+        if (piece["id"] not in conflicts and row.get("request") and observation_type(piece) == "physical"
+                and seen and seen <= today):
+            advertising[piece["sender"]] += 1
+            if row["decision"]["recipient_role"] == "former_resident":
+                former[piece["sender"]] += 1
 
-    repeat_offenders = []
-    within_window = []
-    quiet_so_far = []
-    pending_submission = []
-
+    groups = {"repeat_offenders": [], "within_processing_window": [], "quiet_so_far": [], "pending_submission": []}
     for entry in ledger_entries:
         req = entry["request"]
         state = entry["summary"]["state"]
-        if state == "closed_by_user":
+        if state == "closed_by_user" or req["kind"] not in ROLES:
             continue
-        sub_day = _submission_date(entry)
-        if sub_day is None:
-            pending_submission.append({
-                "id": req["id"],
-                "sender": req["sender"],
-                "kind": req["kind"],
-                "state": state,
-            })
+        item = {"id": req["id"], "sender": req["sender"], "kind": req["kind"], "state": state}
+        submitted = _submission_date(entry)
+        if submitted is None or submitted > today:
+            step = next_step(entry, today)
+            item.update(next=step["next"], note=step["instruction"])
+            groups["pending_submission"].append(item)
             continue
 
-        change_day = _change_reported_date(entry)
-        latest_route = entry["routes"][-1] if entry.get("routes") else None
-        used_channel = latest_route["channel"] if latest_route else None
-
-        # Gather later observations from BOTH ledger mail_observed events and current staged mail.json.
-        later_dates = []
-        for ev in entry.get("events", []):
-            if ev["kind"] == "mail_observed":
-                obs = _parse_iso_day(ev.get("observed_on"))
-                if obs and obs > sub_day:
-                    later_dates.append({"date": obs.isoformat(), "source": "ledger_event", "evidence": ev["evidence"]})
-
-        target_sender = normalize(req["sender"])
-        target_addr = address_key(req["address"])
-        for piece in pieces:
-            obs = _parse_iso_day(piece.get("received_on"))
-            if not obs or obs <= sub_day:
-                continue
-            if normalize(piece.get("sender", "")) == target_sender and address_key(piece.get("address", "")) == target_addr:
-                later_dates.append({
-                    "date": obs.isoformat(),
-                    "source": "staged_mail",
-                    "piece_id": piece["id"],
-                    "evidence": piece["evidence"],
-                })
-
-        days_elapsed = (today - sub_day).days
-        if not later_dates:
-            quiet_so_far.append({
-                "id": req["id"],
-                "sender": req["sender"],
-                "kind": req["kind"],
-                "submitted_on": sub_day.isoformat(),
-                "days_since_submission": days_elapsed,
-                "state": state,
-                "note": "No later pieces recorded in current batch/ledger; continuous coverage is required before concluding suppression.",
-            })
+        route = submission_route(entry)
+        route_days = processing_days(route)
+        days = window_days or route_days or DEFAULT_PROCESSING_WINDOW_DAYS
+        source = "override" if window_days else ("route" if route_days else "fallback")
+        evidence = _observations(entry, staged[normalize(req["sender"])], (plan_value or {}).get("household"),
+                                 submitted, today, days, conflicts)
+        matches = [r for r in evidence if r["counted"]]
+        item.update(
+            submitted_on=submitted.isoformat(), days_since_submission=(today - submitted).days,
+            used_channel=route["channel"] if route else None, window_days=days, window_source=source,
+            route_window_days=route_days, observations=evidence, later_observation_count=len(matches),
+            late_observation_count=sum(r["late"] for r in matches),
+        )
+        if not matches:
+            item["note"] = "No matching physical ads recorded. Coverage is unknown."
+            groups["quiet_so_far"].append(item)
             continue
 
-        latest_seen = max(date.fromisoformat(x["date"]) for x in later_dates)
-        days_after_sub = (latest_seen - sub_day).days
-        past_change = bool(change_day and latest_seen > change_day)
-        past_window = days_after_sub >= window_days
+        latest = max(date.fromisoformat(row["date"]) for row in matches)
+        change = _change_reported_date(entry)
+        item.update(latest_observed_on=latest.isoformat(), days_after_submission=(latest - submitted).days,
+                    after_provider_change_report=bool(change and latest > change))
+        if not item["late_observation_count"]:
+            item["note"] = "All matching ads fell inside the review window. Wait and keep the receipt."
+            groups["within_processing_window"].append(item)
+            continue
 
-        if past_window or past_change:
-            alts = _alternative_routes(req["sender"], used_channel)
-            escalation_options = []
-            if alts:
-                escalation_options.append(f"Try alternate verified channel: {alts[0]['directory_id']} ({alts[0]['channel']}: {alts[0]['destination']})")
-            if req["kind"] == "former_resident":
-                escalation_options.append("Prepare a local USPS delivery office complaint (`mail-stop office-draft`) with dated envelope evidence.")
-            escalation_options.append("Check whether the new piece uses a different name variation, list source, or uncompleted confirmation link.")
-            repeat_offenders.append({
-                "id": req["id"],
-                "sender": req["sender"],
-                "kind": req["kind"],
-                "submitted_on": sub_day.isoformat(),
-                "latest_observed_on": latest_seen.isoformat(),
-                "days_after_submission": days_after_sub,
-                "after_provider_change_report": past_change,
-                "later_observation_count": len(later_dates),
-                "used_channel": used_channel,
-                "alternate_routes": alts,
-                "recommended_escalations": escalation_options,
-            })
-        else:
-            within_window.append({
-                "id": req["id"],
-                "sender": req["sender"],
-                "kind": req["kind"],
-                "submitted_on": sub_day.isoformat(),
-                "latest_observed_on": latest_seen.isoformat(),
-                "days_after_submission": days_after_sub,
-                "window_days": window_days,
-                "note": f"Observed within {window_days}-day print-cycle lag; wait before escalating or resending.",
-            })
-
-    # Rank recurring junk & former-resident senders in the current batch.
-    junk_counter: Counter[str] = Counter()
-    former_counter: Counter[str] = Counter()
-    for p in pieces:
-        dec = decisions.get(p["id"], {})
-        sender = p.get("sender") or "(unidentified)"
-        if p.get("kind") == "advertisement":
-            junk_counter[sender] += 1
-        if dec.get("recipient_role") == "former_resident":
-            former_counter[sender] += 1
+        alts = _alternative_routes(req["sender"], item["used_channel"])
+        steps = ["Check the label, original receipt, list scope and any outstanding confirmation. Do not automatically resend."]
+        if alts:
+            steps.append(f"Unverified directory lead for review only: {alts[0]['directory_id']} ({alts[0]['channel']}).")
+        item.update(alternate_routes=alts, recommended_escalations=steps)
+        groups["repeat_offenders"].append(item)
 
     return {
         "schema_version": 1,
         "audited_on": today.isoformat(),
-        "processing_window_days": window_days,
-        "counts": {
-            "repeat_offenders": len(repeat_offenders),
-            "within_processing_window": len(within_window),
-            "quiet_so_far": len(quiet_so_far),
-            "pending_submission": len(pending_submission),
-        },
-        "repeat_offenders": repeat_offenders,
-        "within_processing_window": within_window,
-        "quiet_so_far": quiet_so_far,
-        "pending_submission": pending_submission,
-        "top_junk_senders": [{"sender": s, "count": c} for s, c in junk_counter.most_common(10)],
-        "top_former_resident_senders": [{"sender": s, "count": c} for s, c in former_counter.most_common(10)],
+        "processing_window_days": window_days or DEFAULT_PROCESSING_WINDOW_DAYS,
+        "window_override_days": window_days,
+        "counts": {key: len(value) for key, value in groups.items()},
+        **groups,
+        "top_junk_senders": [{"sender": s, "count": c} for s, c in advertising.most_common(10)],
+        "top_former_resident_senders": [{"sender": s, "count": c} for s, c in former.most_common(10)],
         "mail_reduction_verified": False,
-        "note": "Audit compares recorded ledger submissions against observed mail dates; silence alone does not prove permanent suppression.",
+        "note": "Only reviewed physical ads count. Selected observations cannot establish suppression or mail reduction.",
     }
 
 
+def _literal(value):
+    """Keep user-controlled IDs and sender names inside one Markdown code span."""
+    return "`" + "".join(c if c.isprintable() and c != "`" else f"\\u{ord(c):04x}" for c in value) + "`"
+
+
 def render_audit_markdown(report: dict) -> str:
-    c = report["counts"]
+    counts = report["counts"]
     lines = [
         f"# Mail Stop Recurrence Audit — {report['audited_on']}",
         "",
-        (
-            f"**Status:** {c['repeat_offenders']} repeat offender(s) past {report['processing_window_days']}d · "
-            f"{c['within_processing_window']} within print-cycle lag · "
-            f"{c['quiet_so_far']} quiet since submission · "
-            f"{c['pending_submission']} pending submission"
-        ),
+        f"{counts['repeat_offenders']} for review · {counts['within_processing_window']} within window · "
+        f"{counts['quiet_so_far']} without a matching ad · {counts['pending_submission']} without a recorded submission",
         "",
     ]
-    if report["repeat_offenders"]:
-        lines.append("## Repeat Offenders — Escalation Recommended")
-        for item in report["repeat_offenders"]:
-            lines.append(
-                f"- **{item['sender']}** (`{item['id']}`): submitted {item['submitted_on']}, "
-                f"still observed on {item['latest_observed_on']} ({item['days_after_submission']} days later)"
-            )
-            for step in item["recommended_escalations"]:
+    for bucket, title in (
+        ("repeat_offenders", "Past the window — review only"),
+        ("within_processing_window", "Within the window"),
+        ("quiet_so_far", "No matching physical ads recorded"),
+        ("pending_submission", "Pending or uncertain"),
+    ):
+        if not report[bucket]:
+            continue
+        lines.append(f"## {title}")
+        for item in report[bucket]:
+            lines.append(f"- {_literal(item['sender'])} ({_literal(item['id'])})")
+            if "submitted_on" in item:
+                lines.append(
+                    f"  - Submitted {item['submitted_on']} · {item['window_days']} days ({item['window_source']}) · "
+                    f"{item['later_observation_count']} matching ads · {item['late_observation_count']} late"
+                )
+                for row in item["observations"]:
+                    lines.append(f"  - {_literal(row['piece_id'])} · {row['date'] or 'undated'} · {row['source']} · {row['reason'].replace('_', ' ')}")
+            if item.get("note"):
+                lines.append(f"  - {item['note']}")
+            for step in item.get("recommended_escalations", []):
                 lines.append(f"  - {step}")
-        lines.append("")
-    if report["within_processing_window"]:
-        lines.append("## Within Print-Cycle Lag (Wait — Do Not Resend Yet)")
-        for item in report["within_processing_window"]:
-            lines.append(
-                f"- **{item['sender']}**: submitted {item['submitted_on']}, observed {item['latest_observed_on']} "
-                f"({item['days_after_submission']}/{item['window_days']} days)"
-            )
-        lines.append("")
-    if report["top_junk_senders"]:
-        lines.append("## Top Recurring Advertising Senders (Current Batch)")
-        for row in report["top_junk_senders"]:
-            lines.append(f"- {row['sender']}: {row['count']}")
         lines.append("")
     lines.append(f"_{report['note']}_")
     return "\n".join(lines) + "\n"

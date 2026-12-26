@@ -42,7 +42,8 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(responses[1]["result"], {})
 
         tool_names = [t["name"] for t in responses[2]["result"]["tools"]]
-        self.assertEqual(len(tool_names), 12)
+        self.assertEqual(len(tool_names), 13)
+        self.assertIn("mail_stop_status", tool_names)
         self.assertIn("mail_stop_audit", tool_names)
         self.assertIn("mail_stop_execute_preview", tool_names)
         # Paid Lob send must never be exposed over MCP.

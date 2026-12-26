@@ -5,7 +5,7 @@ Playwright is an optional extra (`pip install ".[browser]"`).
 
 Safety invariants:
 - Never sends without a current verified route matching the draft's exact sender/channel.
-- Never sends twice: checks ledger state before dispatch and records `submitted` or `uncertain`.
+- Records a durable uncertain claim before dispatch. A crash requires manual reconciliation.
 - Never bypasses CAPTCHAs or anti-bot checks: pauses in a visible browser for human completion.
 - Supports dry-run preview by default for every channel.
 """
@@ -25,7 +25,7 @@ from pathlib import Path
 from .brief import render_reminders_applescript
 from .imap_pull import read_secret_file
 from .ledger import Ledger, validate_event
-from .policy import InputError
+from .policy import InputError, require_dispatch_evidence
 from .routes import latest as latest_route, ready as route_ready
 
 SMTP_PRESETS = {
@@ -39,6 +39,7 @@ SMTP_PRESETS = {
 LOCKED_STATES = {
     "submission_recorded",
     "submission_uncertain",
+    "test_submission_uncertain",
     "provider_acknowledged",
     "provider_reported_change",
     "closed_by_user",
@@ -161,6 +162,7 @@ def execute_email(
             "note": "Dry run only. Pass --send after reviewing recipient, subject, and body to dispatch via your SMTP account.",
         }
 
+    require_dispatch_evidence(entry, today=today)
     host, port, ssl_mode = resolve_smtp_host(smtp_host, smtp_port, use_ssl)
     login_user = (username or from_email).strip()
     secret = password
@@ -185,6 +187,10 @@ def execute_email(
         client = factory(host, port, ssl_mode)
         try:
             client.login(login_user, secret)
+            ledger.claim_attempt(
+                draft_id, "SMTP dispatch started. Check the existing message before any retry.",
+                reference=msg_id, expected_route=route,
+            )
             dispatched = True
             client.send_message(msg)
         finally:
@@ -192,15 +198,10 @@ def execute_email(
                 client.quit()
             except Exception:
                 pass
+    except InputError:
+        raise
     except Exception:
         if dispatched:
-            # Outcome after entering send_message is ambiguous; lock as uncertain to prevent duplicates.
-            ledger.record(draft_id, validate_event(
-                "uncertain",
-                "local_note",
-                f"SMTP dispatch to {to_email} errored mid-send; check your Sent folder before retrying.",
-                reference=msg_id,
-            ))
             raise InputError("SMTP send outcome is uncertain and recorded in the ledger. Check your Sent folder; do not auto-retry.") from None
         raise InputError("SMTP login/connection failed before sending. Check host, port, and app password.") from None
 
@@ -223,7 +224,10 @@ def build_form_fill_plan(entry: dict, route: dict, *, contact_name: str = "", co
     """Build a structured pre-fill plan for an official opt-out web form."""
     req = entry["request"]
     addr = parse_address_parts(req["address"])
-    full_name = (contact_name or ("" if req["recipient"] == "Current Resident" else req["recipient"])).strip()
+    # A former addressee is never the person authorizing this request.
+    full_name = contact_name.strip()
+    if not full_name and req["kind"] == "household":
+        full_name = req["recipient"].strip()
     parts = full_name.split()
     first_name = parts[0] if parts else ""
     last_name = " ".join(parts[1:]) if len(parts) > 1 else ""
@@ -341,6 +345,7 @@ def execute_form(
             "note": "Dry run only. Pass --launch to open the official form in a visible Playwright browser with fields pre-filled for your review.",
         }
 
+    require_dispatch_evidence(entry, today=today)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -354,6 +359,8 @@ def execute_form(
         context = browser.new_context()
         page = context.new_page()
         page.goto(route["destination"], wait_until="domcontentloaded", timeout=30_000)
+        ledger.claim_attempt(draft_id, "Interactive form opened for review. Verify the outcome before retrying.",
+                             expected_route=route)
         filled_fields = _autofill_visible_inputs(page, fill_plan["fields"])
         captcha_detected = _detect_captcha_in_page(page)
         print(
@@ -361,14 +368,16 @@ def execute_form(
             f"Pre-filled fields: {', '.join(filled_fields) or '(none matched automatically)'}\n"
             f"CAPTCHA detected: {'YES — complete it directly in the browser' if captcha_detected else 'none detected'}\n"
             "Review every field in the browser window, complete any verification, and submit if ready.\n"
-            "Press ENTER here once done (or Ctrl+C to cancel)...",
+            + ("Type SUBMITTED only after you have submitted the form. Otherwise press ENTER. "
+             if record_submitted else "Press ENTER when finished. Record any submission separately. "),
             file=sys.stderr,
             flush=True,
         )
         try:
-            input()
+            confirmed = input().strip() == "SUBMITTED"
         except EOFError:
-            pass
+            confirmed = False
+        record_submitted = bool(record_submitted and confirmed)
         if receipts_dir:
             rdir = Path(receipts_dir).expanduser().absolute()
             rdir.mkdir(mode=0o700, parents=True, exist_ok=True)

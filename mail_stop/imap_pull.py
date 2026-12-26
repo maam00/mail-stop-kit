@@ -14,7 +14,7 @@ import stat
 from datetime import date, timedelta
 from pathlib import Path
 
-from .ingest import ingest_path
+from .ingest import ingest_path, _check_workspace_for_write
 from .policy import InputError
 
 DEFAULT_USPS_SENDERS = (
@@ -92,6 +92,8 @@ def pull_informed_delivery(
     if not isinstance(max_messages, int) or not 1 <= max_messages <= 200:
         raise InputError("max_messages must be between 1 and 200.")
 
+    folder = Path(data_dir).expanduser().absolute()
+    _check_workspace_for_write(folder, digest_source=True)
     resolved_host, resolved_port = resolve_imap_host(host, port)
     secret = password
     if not secret and password_file:
@@ -101,9 +103,6 @@ def pull_informed_delivery(
     if not secret:
         raise InputError(f"IMAP password required via --password-file or {password_env} env var.")
 
-    folder = Path(data_dir).expanduser().absolute()
-    if folder.is_symlink():
-        raise InputError("Use a dedicated directory, not a symlink, for private data.")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(folder, 0o700)
     raw_dir = folder / "digests"

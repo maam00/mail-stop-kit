@@ -16,7 +16,7 @@ PURPOSES = {"household": "promotional_postal_mail", "occupant": "promotional_pos
             "former_resident": "promotional_postal_mail", "delivery_correction": "local_delivery_correction"}
 FIELDS = {"directory_id", "sender_exact", "provider_scope", "purpose", "channel", "destination", "source_url", "checked_on",
           "verification", "scope_confirmed", "authority_confirmed", "eligibility", "required_steps", "steps_confirmed",
-          "confirmation_required", "processing_window", "review_on", "requires_physical_enclosure"}
+          "confirmation_required", "processing_window", "processing_window_days", "review_on", "requires_physical_enclosure"}
 MAX_ROUTE_AGE_DAYS = 30  # Local review policy, not a provider promise.
 
 
@@ -77,7 +77,7 @@ def template(ident):
 def validate(value, request, today=None):
     today = today or date.today()
     exact_keys(value, FIELDS, "Route")
-    required = FIELDS - {"directory_id", "processing_window", "review_on"}
+    required = FIELDS - {"directory_id", "processing_window", "processing_window_days", "review_on"}
     if not required <= set(value):
         raise InputError("The route is missing documented scope, verification or required-step fields.")
     if request["kind"] not in PURPOSES or value.get("purpose") != PURPOSES[request["kind"]]:
@@ -109,16 +109,58 @@ def validate(value, request, today=None):
     if out["channel"] == "phone" and not re.fullmatch(r"\+?[0-9(). -]{7,40}", out["destination"]):
         raise InputError("Use the exact public phone number from the official source.")
     out["processing_window"] = text(value.get("processing_window", ""), "Provider-stated processing window", 600, allow_empty=True)
+    if "processing_window_days" in value:
+        days = value["processing_window_days"]
+        if type(days) is not int or days < 1:
+            raise InputError("processing_window_days must be a positive whole number of days.")
+        out["processing_window_days"] = days
     out["review_on"] = day(value["review_on"]).isoformat() if value.get("review_on") else None
     out["directory_id"] = value.get("directory_id")
     if out["directory_id"] is not None:
         known = template(text(out["directory_id"], "Directory ID", 100))
+        if "processing_window_days" in known:
+            out.setdefault("processing_window_days", known["processing_window_days"])
         # Directory suggestions cannot silently be repurposed across business/consumer scopes.
         for key in ("sender_exact", "provider_scope", "purpose", "channel", "destination", "source_url", "eligibility",
-                    "required_steps", "confirmation_required", "processing_window", "requires_physical_enclosure"):
-            if out[key] != known[key]:
+                    "required_steps", "confirmation_required", "processing_window", "processing_window_days", "requires_physical_enclosure"):
+            if out.get(key) != known.get(key):
                 raise InputError("This attachment changes the directory route's source, destination or scope. Use a separately researched custom route instead of mislabeling it.")
     return out
+
+
+def submission_route(entry):
+    """Retrieve the route in effect at submission, never a later replacement."""
+    routes = entry.get("routes", [])
+    for event in entry.get("events", []):
+        if event["kind"] != "submitted":
+            continue
+        if "route_revision" in event:
+            revision = event["route_revision"]
+            return routes[revision - 1] if 0 < revision <= len(routes) else None
+        # Historical ledgers predate revision binding. Their own UTC record
+        # timestamps provide the best available evidence of attachment order.
+        return next((r for r in reversed(routes)
+                     if r.get("recorded_at", "") <= event.get("recorded_at", "")), None)
+    for mailing in entry.get("lob_mailings", []):
+        if mailing["mode"] == "live" and mailing["state"] == "accepted":
+            return mailing.get("route_snapshot")
+    return None
+
+
+def processing_days(route):
+    """Read an explicit upper bound, including exact pre-upgrade directory records."""
+    if not route:
+        return None
+    if "processing_window_days" in route:
+        return route["processing_window_days"]
+    if route.get("directory_id"):
+        # Do not guess a number from arbitrary prose or a similar sender name.
+        fields = ("directory_id", "sender_exact", "provider_scope", "channel", "destination",
+                  "source_url", "purpose", "processing_window")
+        for item in directory()["routes"]:
+            if all(item[k] == route.get(k) for k in fields):
+                return item.get("processing_window_days")
+    return None
 
 
 def attach(ledger, ident, value, today=None):
@@ -159,7 +201,7 @@ def postal_route(db, ident, today=None):
     return route
 
 
-def next_step(entry, today=None):
+def next_step(entry, today=None, *, late_ids=None):
     today = today or date.today()
     state = entry["summary"]["state"]
     route = dict(entry["routes"][-1]) if entry["routes"] else None
@@ -177,14 +219,15 @@ def next_step(entry, today=None):
     if state in {"submission_recorded", "provider_acknowledged", "provider_reported_change"}:
         if request["kind"] == "household_kit":
             return result("waiting_for_household_kit", "Provider acceptance is not delivery. After the paper notes arrive, place the name note and give the carrier copy by an agreed handoff; close when you are done.")
-        if route and route["confirmation_required"] and state != "provider_reported_change" and not any(e["kind"] == "confirmation_completed" for e in entry["events"]):
+        used_route = submission_route(entry)
+        if used_route and used_route["confirmation_required"] and state != "provider_reported_change" and not any(e["kind"] == "confirmation_completed" for e in entry["events"]):
             return result("confirmation_needed", "Check the actual provider receipt for its verification step. Approval to submit does not prove that confirmation was completed.")
         if route and route["review_on"] and day(route["review_on"]) <= today:
             return result("review_due", "Your chosen review date has arrived. Inspect actual receipts and later observations; this is not a provider failure deadline or resend instruction.")
-        observation = entry["summary"]["latest_mail_observation"]
-        changes = [e for e in entry["events"] if e["kind"] == "change_reported"]
-        if observation and changes and observation["observed_on"] > changes[-1]["recorded_at"][:10]:
-            return result("review_new_observation", "A later piece was observed after a provider-reported change. Review its recipient/address and evidence; do not automatically resend.")
+        from .audit import has_late_ledger_ad
+        late = (request["id"] in late_ids if late_ids is not None else has_late_ledger_ad(entry, today))
+        if late:
+            return result("review_new_observation", "A matching physical ad was recorded past the review window. Check the label and receipt in audit. Do not automatically resend.")
         return result("waiting", "Keep the existing receipt and review any provider instructions or later mail. Acceptance does not establish correction.")
     if request["kind"] in {"household_kit", "delivery_correction"}:
         return result("ready_for_review", "Review the complete local draft and its confirmed destination. A test result is not a real send. No automatic contact.")

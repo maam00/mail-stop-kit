@@ -22,7 +22,7 @@ class UiTests(unittest.TestCase):
         (self.ws / "images" / "env-1.jpg").write_bytes(b"\xff\xd8\xff\xe0TESTJPG\xff\xd9")
         (self.ws / "sources.json").write_text(json.dumps({
             "schema_version": 1,
-            "items": {"env-1": {"source_type": "informed_delivery_email", "image_file": "env-1.jpg", "digest_date": "2026-10-20"}},
+            "items": {"env-1": {"source_type": "local_scan_or_photo", "image_file": "env-1.jpg", "digest_date": "2026-10-20"}},
         }), encoding="utf-8")
         (self.ws / "mail.json").write_text(json.dumps([{
             "id": "env-1",
@@ -49,6 +49,30 @@ class UiTests(unittest.TestCase):
             headers["X-MailStop-Token"] = token
         with patch("socket.socket", side_effect=AssertionError("Network forbidden")):
             return dispatch_request(self.ctx, method, path, body_bytes=body_bytes, headers=headers)
+
+    def test_untrusted_preview_cannot_be_promoted_by_an_edit(self):
+        path = self.ws / "sources.json"
+        path.write_text(path.read_text().replace("local_scan_or_photo", "informed_delivery_email"))
+        piece = self.ctx.load_mail()[0]
+        piece.update(observation_type="physical", evidence="manually changed",
+                     reviewed_fields=["sender", "recipient", "address", "kind"])
+        self.assertEqual(self.ctx.save_piece(piece)["observation_type"], "preview")
+        self.assertIsNone(self.ctx.build_state()["plan"]["pieces"][0]["request"])
+
+    def test_review_does_not_make_attestations_for_you(self):
+        html = self._req("/")[2].decode()
+        for shortcut in ("btn-confirm-all", "p.address || STATE.household.address", "scope_confirmed: true"):
+            self.assertNotIn(shortcut, html)
+        case = dict(self.ctx.load_mail()[0], observation_type="physical", received_on=None)
+        with self.assertRaises(InputError):
+            self.ctx.save_piece(case)
+
+    def test_refuses_unrecognized_host_before_rendering_private_review(self):
+        for host in ("example.invalid:8765", "localhost.example.invalid", "127.0.0.1@example.invalid"):
+            status, _, raw = dispatch_request(self.ctx, "GET", "/api/state", headers={"Host": host})
+            self.assertEqual(status, 403)
+            self.assertNotIn(b"Alex", raw)
+        self.assertEqual(dispatch_request(self.ctx, "GET", "/", headers={"Host": "127.0.0.1:8765"})[0], 200)
 
     def test_refuses_non_loopback_bind(self):
         with self.assertRaises(InputError):
@@ -83,7 +107,7 @@ class UiTests(unittest.TestCase):
             "kind": "advertisement",
             "evidence": "Synthetic coupon envelope",
             "reviewed_fields": ["sender", "recipient", "address", "kind"],
-            "received_on": "2026-10-20",
+            "received_on": "2026-10-20", "observation_type": "physical",
         })
         self.assertEqual(status, 200)
 
@@ -93,6 +117,14 @@ class UiTests(unittest.TestCase):
         draft_ids = json.loads(raw)["draft_ids"]
         self.assertEqual(len(draft_ids), 1)
         draft_id = draft_ids[0]
+
+        for invalid in (False, "false", 1, None):
+            status, _, _ = self._req("/api/attach-directory-route", method="POST", token=self.ctx.token, body={
+                "id": draft_id, "directory_id": "valpak", "scope_confirmed": True,
+                "authority_confirmed": True, "steps_confirmed": invalid,
+            })
+            self.assertEqual(status, 400)
+        self.assertFalse(self.ctx.ledger().get(draft_id)["routes"])
 
         # Attach verified Valpak route.
         status, _, raw = self._req("/api/attach-directory-route", method="POST", token=self.ctx.token, body={

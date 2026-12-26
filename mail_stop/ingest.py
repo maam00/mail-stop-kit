@@ -13,6 +13,8 @@ import json
 import mailbox
 import os
 import re
+import stat
+import tempfile
 from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -82,35 +84,44 @@ class _HtmlImgParser(HTMLParser):
             self.text_chunks.append(cleaned)
 
 
-def _write_private_json(path: Path, value) -> None:
+def _private_file_exists(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise InputError("Private files must be regular files with one link.")
+    return True
+
+
+def _write_atomic(path: Path, data: bytes, *, replace: bool) -> None:
+    if path.parent.is_symlink():
+        raise InputError("Private files need a dedicated directory, not a symlink.")
+    if _private_file_exists(path) and not replace:
+        if path.read_bytes() == data:
+            return
+        raise InputError("An existing image has different contents. Check the workspace before continuing.")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(value, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    # mkstemp creates a unique owner-only file on the destination filesystem.
+    # Do not chmod the destination after replacement or follow an old .tmp link.
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".mail-stop-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _write_private_json(path: Path, value) -> None:
+    data = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+    _write_atomic(path, data.encode("utf-8"), replace=True)
 
 
 def _write_private_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.exists():
-        if path.is_symlink() or not path.is_file():
-            raise InputError("Refusing to overwrite non-regular staged image path.")
-        if path.read_bytes() == data:
-            os.chmod(path, 0o600)
-            return
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    _write_atomic(path, data, replace=False)
 
 
 def _parse_date_token(text_value: str) -> str | None:
@@ -179,21 +190,99 @@ def _verify_informed_delivery(msg) -> bool:
     return False
 
 
-def _load_existing_staging(data_dir: Path) -> tuple[list[dict], dict]:
-    mail_path = data_dir / "mail.json"
+def _require_household_workspace(folder: Path):
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise InputError("Use a dedicated directory, not a symlink, for private data.")
+    if any(os.path.lexists(folder / name) for name in (".mail-stop-demo-v1", "handoff.sqlite3")):
+        raise InputError("Keep the fictional demo separate. Choose a different folder for household data.")
+
+
+def _read_sources(data_dir: Path) -> dict:
+    _require_household_workspace(data_dir)
     sources_path = data_dir / "sources.json"
-    pieces = []
-    if mail_path.exists():
-        raw = json.loads(mail_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, list):
-            raise InputError("Existing mail.json must be a JSON array.")
-        pieces = [validate_piece(item) for item in raw]
-    sources = {"schema_version": 1, "items": {}}
-    if sources_path.exists():
-        loaded = json.loads(sources_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict) and isinstance(loaded.get("items"), dict):
-            sources = loaded
-    return pieces, sources
+    if not _private_file_exists(sources_path):
+        return {"schema_version": 1, "items": {}}
+    try:
+        sources = json.loads(sources_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        raise InputError("Cannot read sources.json. Check the local source records.") from None
+    if (not isinstance(sources, dict) or type(sources.get("schema_version")) is not int or sources["schema_version"] != 1
+            or not isinstance(sources.get("items"), dict)):
+        raise InputError("Unsupported sources.json format.")
+    for meta in sources["items"].values():
+        if not isinstance(meta, dict) or meta.get("source_type") not in (
+                "informed_delivery_email", "email_attachment", "local_scan_or_photo"):
+            raise InputError("Invalid source type in sources.json.")
+    return sources
+
+
+def staged_piece(value, source_items):
+    """Preserve email provenance across edits, including pre-schema imports."""
+    piece = validate_piece(value)
+    source = source_items.get(piece["id"])
+    if source:
+        if source["source_type"] in ("informed_delivery_email", "email_attachment"):
+            piece["observation_type"] = "preview"
+        else:
+            piece.setdefault("observation_type", "unknown")
+    return piece
+
+
+def _validate_staged(raw, sources):
+    if not isinstance(raw, list):
+        raise InputError("Existing mail.json must be a JSON array.")
+    return [staged_piece(item, sources["items"]) for item in raw]
+
+
+def staged_mail(data_dir, raw) -> list[dict]:
+    """Validate staged observations against the workspace's local source records."""
+    return _validate_staged(raw, _read_sources(Path(data_dir)))
+
+
+def _load_existing_staging(data_dir: Path) -> tuple[list[dict], dict]:
+    sources = _read_sources(data_dir)
+    mail_path = data_dir / "mail.json"
+    try:
+        raw = json.loads(mail_path.read_text(encoding="utf-8")) if _private_file_exists(mail_path) else []
+    except (OSError, ValueError):
+        raise InputError("Cannot read the existing mail.json. Check the private workspace.") from None
+    return _validate_staged(raw, sources), sources
+
+
+def _check_workspace_for_write(folder: Path, *, digest_source=False):
+    """Validate before mkdir, chmod, ledger setup or replacement of any record."""
+    _require_household_workspace(folder)
+    for location in (folder, folder.resolve()):
+        if any(os.path.lexists(parent / ".git") for parent in (location, *location.parents)):
+            raise InputError("Keep private mail outside Git repositories.")
+    if not folder.exists():
+        return [], {"schema_version": 1, "items": {}}
+    names = {p.name for p in folder.iterdir()}
+    if "mail-stop.sqlite3" in names:
+        raise InputError("A standalone ledger cannot be reused as a household workspace.")
+    for name in ("images", "ledger", "digests"):
+        if name in names:
+            _require_household_workspace(folder / name)
+    staging = {"mail.json", "sources.json", "images"}
+    # IMAP can save digests before the first ingest. Only accept its own raw
+    # folder as this exception, never claim an arbitrary non-empty directory.
+    raw_import = digest_source and names == {"digests"} and all(
+        re.fullmatch(r"digest-[0-9a-f]{16}\.eml", p.name) and _private_file_exists(p)
+        for p in (folder / "digests").iterdir()
+    )
+    if "household.json" in names:
+        db = folder / "ledger" / "mail-stop.sqlite3"
+        if not staging <= names or not _private_file_exists(db) or not _private_file_exists(folder / "household.json"):
+            raise InputError("Incomplete workspace. Check its private files before continuing.")
+        for suffix in ("-journal", "-shm", "-wal"):
+            _private_file_exists(db.with_name(db.name + suffix))
+        try:
+            validate_household(json.loads((folder / "household.json").read_text(encoding="utf-8")))
+        except (ValueError, OSError):
+            raise InputError("Check the existing household.json before continuing.") from None
+    elif names and not raw_import and names - {"digests"} != staging:
+        raise InputError("Choose a new or empty directory, or an existing Mail Stop Kit workspace.")
+    return _load_existing_staging(folder)
 
 
 def init_workspace(data_dir, *, address: str, residents: list[str], former_residents: list[str] | None = None, force: bool = False) -> dict:
@@ -204,12 +293,11 @@ def init_workspace(data_dir, *, address: str, residents: list[str], former_resid
         "residents": residents,
         "former_residents": former_residents or [],
     })
-    if folder.is_symlink():
-        raise InputError("Use a dedicated directory, not a symlink, for private data.")
+    _check_workspace_for_write(folder)
     household_path = folder / "household.json"
     if household_path.exists() and not force:
         raise InputError("household.json already exists in this folder. Pass --force to replace it.")
-    # Initialize ledger first (creates folder 0700 and validates it isn't a cluttered unrelated directory).
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     ledger_dir = folder / "ledger"
     Ledger(ledger_dir)
     os.chmod(folder, 0o700)
@@ -330,6 +418,7 @@ def _extract_from_email_message(msg, *, origin_label: str, images_dir: Path, inc
             "address": "",
             "kind": "unknown",
             "is_mailpiece": not is_nonmail,
+            "observation_type": "preview",
             "evidence": "; ".join(evidence_bits),
             "reviewed_fields": [],
             "received_on": digest_date,
@@ -356,11 +445,13 @@ def _extract_from_email_message(msg, *, origin_label: str, images_dir: Path, inc
     return pieces, source_entries, stats
 
 
-def _extract_from_image_file(file_path: Path, *, images_dir: Path) -> tuple[dict, dict]:
+def _extract_from_image_file(file_path: Path, *, images_dir: Path, scan_hashes: set[str]) -> tuple[dict, dict] | None:
     data = file_path.read_bytes()
     if len(data) == 0:
         raise InputError(f"Empty image/document file: {file_path.name}")
     img_sha = hashlib.sha256(data).hexdigest()
+    if img_sha in scan_hashes:
+        return None
     match = FILENAME_DATE_RE.search(file_path.name)
     if match:
         observed = f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
@@ -370,9 +461,11 @@ def _extract_from_image_file(file_path: Path, *, images_dir: Path) -> tuple[dict
             observed = None
     else:
         observed = None
+    date_source = "filename" if observed is not None else "file_mtime"
     if observed is None:
         observed = datetime.fromtimestamp(file_path.stat().st_mtime, tz=timezone.utc).date().isoformat()
-    piece_id = "scan-" + hashlib.sha256(f"{file_path.name}|{observed}|{img_sha}".encode()).hexdigest()[:16]
+    # A filename, copy date or extension change is not another delivery.
+    piece_id = "scan-" + img_sha[:16]
     ext = file_path.suffix.lower()
     image_name = f"{piece_id}{ext}"
     image_path = images_dir / image_name
@@ -384,6 +477,7 @@ def _extract_from_image_file(file_path: Path, *, images_dir: Path) -> tuple[dict
         "address": "",
         "kind": "unknown",
         "is_mailpiece": True,
+        "observation_type": "unknown",
         "evidence": f"Local scan/photo ({file_path.name}); awaiting transcription and human review; staged image: {image_name}",
         "reviewed_fields": [],
         "received_on": observed,
@@ -392,7 +486,7 @@ def _extract_from_image_file(file_path: Path, *, images_dir: Path) -> tuple[dict
         "source_type": "local_scan_or_photo",
         "origin": str(file_path),
         "original_filename": file_path.name,
-        "observed_date_source": "filename" if match else "file_mtime",
+        "observed_date_source": date_source,
         "observed_on": observed,
         "image_file": image_name,
         "image_path": str(image_path),
@@ -409,35 +503,46 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
     prior human review or transcription is never overwritten.
     """
     src = Path(source_path).expanduser().absolute()
-    if not src.exists():
-        raise InputError("Ingest source path does not exist.")
+    if src.is_symlink() or not src.exists():
+        raise InputError("Choose an existing ingest source rather than a symlink.")
     folder = Path(data_dir).expanduser().absolute()
-    if folder.is_symlink():
-        raise InputError("Use a dedicated directory, not a symlink, for private data.")
+    existing_pieces, sources = _check_workspace_for_write(folder, digest_source=(src == folder / "digests"))
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(folder, 0o700)
     images_dir = folder / "images"
     images_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(images_dir, 0o700)
+    # If the first import fails partway, keep the staging area recognizable
+    # for a retry. No existing file is reset.
+    if not (folder / "mail.json").exists():
+        _write_private_json(folder / "mail.json", [])
+    if not (folder / "sources.json").exists():
+        _write_private_json(folder / "sources.json", sources)
 
-    existing_pieces, sources = _load_existing_staging(folder)
     existing_ids = {p["id"] for p in existing_pieces}
+    # Older scan IDs included filenames and dates. Preserve those IDs, edits
+    # and ledger links. A digest preview never consumes a local scan identity.
+    scan_hashes = {
+        meta["image_sha256"] for meta in sources["items"].values()
+        if meta["source_type"] == "local_scan_or_photo" and isinstance(meta.get("image_sha256"), str)
+    }
 
     # Optionally prefill address from household.json? No — never fabricate observed envelope text;
     # keep address empty unless explicitly supplied, and NEVER mark it in reviewed_fields.
     candidate_files = sorted(src.rglob("*")) if src.is_dir() else [src]
     added_ids = []
-    skipped_duplicates = []
+    skipped_duplicates = 0
     filtered_nonmail_total = 0
     emails_processed = 0
     text_only_emails = 0
     images_processed = 0
 
     def register(piece, source_meta):
+        nonlocal skipped_duplicates
         if default_address and not piece["address"]:
             piece = validate_piece({**piece, "address": default_address})
         if piece["id"] in existing_ids:
-            skipped_duplicates.append(piece["id"])
+            skipped_duplicates += 1
             if piece["id"] not in sources["items"]:
                 sources["items"][piece["id"]] = source_meta
             return
@@ -447,7 +552,11 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
         added_ids.append(piece["id"])
 
     for item in candidate_files:
-        if not item.is_file() or item.name.startswith("."):
+        if item.is_symlink() or not item.is_file() or item.name.startswith("."):
+            continue
+        if item.is_relative_to(images_dir):
+            # A broad input folder may contain the destination too. A staged
+            # digest image is never an independent scan of a physical piece.
             continue
         suffix = item.suffix.lower()
         if suffix == ".eml":
@@ -480,7 +589,12 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
                 mbox.close()
         elif suffix in DOC_EXTENSIONS:
             images_processed += 1
-            piece, meta = _extract_from_image_file(item, images_dir=images_dir)
+            scan = _extract_from_image_file(item, images_dir=images_dir, scan_hashes=scan_hashes)
+            if scan is None:
+                skipped_duplicates += 1
+                continue
+            piece, meta = scan
+            scan_hashes.add(meta["image_sha256"])
             register(piece, meta)
 
     _write_private_json(folder / "mail.json", existing_pieces)
@@ -494,7 +608,7 @@ def ingest_path(source_path, data_dir, *, include_nonmail: bool = False, default
         "images_processed": images_processed,
         "added_count": len(added_ids),
         "added_ids": added_ids,
-        "skipped_duplicates": len(skipped_duplicates),
+        "skipped_duplicates": skipped_duplicates,
         "filtered_nonmail_images": filtered_nonmail_total,
         "total_staged_pieces": len(existing_pieces),
         "human_review_required": True,
